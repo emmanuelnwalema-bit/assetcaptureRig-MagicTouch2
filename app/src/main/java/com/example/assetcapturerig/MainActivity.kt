@@ -86,7 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (60 FPS Auto-Snap + Post-Lock 3D XZ MagicTouch)\n")
+    private val debugLog = StringBuilder("App Initialized (Full-Scale 3D Depth + Letterbox MagicTouch)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -110,6 +110,8 @@ class MainActivity : AppCompatActivity() {
     private var mtFloatInput: FloatArray? = null
     private var mtFloatOutput: FloatArray? = null
     private var centerGaussMap: FloatArray? = null
+    private var mtLetterboxBmp: Bitmap? = null
+    private var mtLetterboxCanvas: Canvas? = null
 
     @Volatile private var isAutoSnapRunning = false
     @Volatile private var lastSnapLatencyMs = 0L
@@ -191,6 +193,41 @@ class MainActivity : AppCompatActivity() {
         val hint: String,
         val targetTilt: Int,
         val targetOrbit: Int
+    )
+
+    private data class LetterboxSpec(
+        val drawW: Int,
+        val drawH: Int,
+        val padX: Int,
+        val padY: Int
+    )
+
+    private data class DepthSnapshot(
+        val width: Int,
+        val height: Int,
+        val depthMm: IntArray,
+        val ox: Float, val oy: Float,
+        val uxX: Float, val uxY: Float,
+        val uyX: Float, val uyY: Float,
+        val camFwdX: Float, val camFwdY: Float, val camFwdZ: Float
+    )
+
+    private data class DepthPt3D(
+        val wx: Float,
+        val wy: Float,
+        val wz: Float,
+        val hAbove: Float,
+        val rayDist: Float
+    )
+
+    private data class MagicTouch3DFit(
+        val worldX: Float,
+        val worldZ: Float,
+        val widthM: Float,
+        val depthM: Float,
+        val heightM: Float,
+        val headingRad: Float,
+        val solverMode: String
     )
 
     private val sequence = listOf(
@@ -334,6 +371,8 @@ class MainActivity : AppCompatActivity() {
             mlExecutor.execute {
                 try { magicTouchInterpreter?.close() } catch (_: Exception) {}
                 magicTouchInterpreter = null
+                try { mtLetterboxBmp?.recycle() } catch (_: Exception) {}
+                mtLetterboxBmp = null
             }
             mlExecutor.shutdown()
         } catch (e: Exception) {}
@@ -373,12 +412,21 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("Auto-Snap + Lock MagicTouch Diagnostics")
+                .setTitle("Full-Scale 3D MagicTouch Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
                 .show()
         }
+    }
+
+    private fun computeLetterboxSpec(sW: Int, sH: Int): LetterboxSpec {
+        val scale = min(mtInW.toFloat() / sW.toFloat(), mtInH.toFloat() / sH.toFloat())
+        val drawW = (sW * scale).roundToInt().coerceIn(32, mtInW)
+        val drawH = (sH * scale).roundToInt().coerceIn(32, mtInH)
+        val padX = (mtInW - drawW) / 2
+        val padY = (mtInH - drawH) / 2
+        return LetterboxSpec(drawW, drawH, padX, padY)
     }
 
     private fun initMagicTouchModel() {
@@ -420,11 +468,11 @@ class MainActivity : AppCompatActivity() {
                     mtFloatOutput = FloatArray(outElems)
                 }
 
-                // Pre-compute center (0.5, 0.5) Gaussian prompt map once to avoid 262k exp() calls per snap
+                // Pre-compute center (0.5, 0.5) Gaussian prompt map once (10.5px sigma fits letterboxed targets cleanly)
                 val gMap = FloatArray(mtInW * mtInH)
                 val cx = mtInW * 0.5f
                 val cy = mtInH * 0.5f
-                val invTwoSigmaSq = 1.0f / (2.0f * 12.0f * 12.0f)
+                val invTwoSigmaSq = 1.0f / (2.0f * 10.5f * 10.5f)
                 var idx = 0
                 for (y in 0 until mtInH) {
                     val dy = y - cy
@@ -435,6 +483,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 centerGaussMap = gMap
+
+                mtLetterboxBmp = Bitmap.createBitmap(mtInW, mtInH, Bitmap.Config.ARGB_8888)
+                mtLetterboxCanvas = Canvas(mtLetterboxBmp!!)
 
                 magicTouchInterpreter = interp
                 logDebug("✓ MagicTouch Ready [CPU-XNNPACK]! In:${inShape.contentToString()} Out:${mtOutShape.contentToString()}")
@@ -498,9 +549,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scalePrism(factor: Float) {
-        prismWidth = (prismWidth * factor).coerceIn(0.04f, 0.50f)
-        prismDepth = (prismDepth * factor).coerceIn(0.04f, 0.50f)
-        prismHeight = (prismHeight * factor).coerceIn(0.02f, 0.40f)
+        prismWidth = (prismWidth * factor).coerceIn(0.04f, 1.20f)
+        prismDepth = (prismDepth * factor).coerceIn(0.04f, 1.20f)
+        prismHeight = (prismHeight * factor).coerceIn(0.02f, 0.85f)
         updateScaleLabels()
         requestOverlayRedraw()
     }
@@ -533,7 +584,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // STRICT 8-RAY TABLE-PLANE GROUNDING & ARCORE 16-BIT DEPTH HEIGHT
+    // ANTI-CAKE-TOP DUAL-RING TABLE-PLANE GROUNDING & 16-BIT DEPTH SNAPSHOT
     // =========================================================================
     private fun followSubsumedPlane(plane: Plane): Plane {
         var p = plane
@@ -553,6 +604,17 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
+    private fun hitUpwardPlane(frame: Frame, x: Float, y: Float): Pair<Plane, Pose>? {
+        val hits = frame.hitTest(x, y)
+        val pHit = hits.firstOrNull { hit ->
+            val t = hit.trackable
+            t is Plane &&
+                t.trackingState == TrackingState.TRACKING &&
+                t.type == Plane.Type.HORIZONTAL_UPWARD_FACING
+        } ?: return null
+        return Pair(followSubsumedPlane(pHit.trackable as Plane), pHit.hitPose)
+    }
+
     private fun resolveStrictTableSurface(frame: Frame): Pair<Plane?, Pose?> {
         val sW = sceneView.width.toFloat()
         val sH = sceneView.height.toFloat()
@@ -560,50 +622,76 @@ class MainActivity : AppCompatActivity() {
 
         val cx = sW * 0.5f
         val cy = sH * 0.5f
-        val centerHits = frame.hitTest(cx, cy)
+        val activeRoot = getActiveRootPlane()
+        val centerHit = hitUpwardPlane(frame, cx, cy)
 
-        val centerPlaneHit = centerHits.firstOrNull { hit ->
-            val t = hit.trackable
-            t is Plane &&
-                t.trackingState == TrackingState.TRACKING &&
-                t.type == Plane.Type.HORIZONTAL_UPWARD_FACING
-        }
-        if (centerPlaneHit != null) {
-            val rootPlane = followSubsumedPlane(centerPlaneHit.trackable as Plane)
-            trackedTablePlane = rootPlane
-            val tableY = rootPlane.centerPose.ty()
-            val pose = Pose(
-                floatArrayOf(centerPlaneHit.hitPose.tx(), tableY, centerPlaneHit.hitPose.tz()),
-                floatArrayOf(0f, 0f, 0f, 1f)
-            )
-            return Pair(rootPlane, pose)
+        // Guard against flat-topped cakes/boxes: if center hits a plane higher than an established
+        // lower table plane (or higher than lower-viewport rays), run the dual-ring table scan instead.
+        if (centerHit != null) {
+            val (centerPlane, centerPose) = centerHit
+            val centerY = centerPlane.centerPose.ty()
+            val higherThanActive = activeRoot != null && centerPlane != activeRoot &&
+                centerY > activeRoot.centerPose.ty() + 0.03f
+
+            var lowerFloorDetected = false
+            if (!higherThanActive) {
+                var lowerVotes = 0
+                val lowY = (sH * 0.85f).coerceIn(8f, sH - 9f)
+                for (frac in floatArrayOf(0.22f, 0.42f, 0.58f, 0.78f)) {
+                    val lh = hitUpwardPlane(frame, sW * frac, lowY)
+                    if (lh != null && lh.first.centerPose.ty() < centerY - 0.04f) {
+                        lowerVotes++
+                    }
+                }
+                if (lowerVotes >= 2) lowerFloorDetected = true
+            }
+
+            if (!higherThanActive && !lowerFloorDetected) {
+                trackedTablePlane = centerPlane
+                val pose = Pose(
+                    floatArrayOf(centerPose.tx(), centerY, centerPose.tz()),
+                    floatArrayOf(0f, 0f, 0f, 1f)
+                )
+                return Pair(centerPlane, pose)
+            }
         }
 
-        // Center ray hit the elevated asset -> cast 8 perimeter rays on the surrounding table
+        // Dual-ring perimeter rays (0.28 + 0.44 * minDim) + lower-viewport table anchors
         val minDim = min(sW, sH)
-        val ringR = minDim * 0.28f
         val planeVotes = mutableMapOf<Plane, Int>()
         var fallbackPose: Pose? = null
 
-        for (i in 0 until 8) {
-            val ang = (2.0 * Math.PI * i / 8.0).toFloat()
-            val px = (cx + ringR * cos(ang)).coerceIn(8f, sW - 9f)
-            val py = (cy + ringR * sin(ang)).coerceIn(8f, sH - 9f)
-            val hits = frame.hitTest(px, py)
-            val pHit = hits.firstOrNull { hit ->
-                val t = hit.trackable
-                t is Plane &&
-                    t.trackingState == TrackingState.TRACKING &&
-                    t.type == Plane.Type.HORIZONTAL_UPWARD_FACING
-            }
-            if (pHit != null) {
-                val rootP = followSubsumedPlane(pHit.trackable as Plane)
-                planeVotes[rootP] = (planeVotes[rootP] ?: 0) + 1
-                if (fallbackPose == null) fallbackPose = pHit.hitPose
+        fun voteRay(px: Float, py: Float) {
+            val hit = hitUpwardPlane(frame, px.coerceIn(8f, sW - 9f), py.coerceIn(8f, sH - 9f)) ?: return
+            planeVotes[hit.first] = (planeVotes[hit.first] ?: 0) + 1
+            if (fallbackPose == null) fallbackPose = hit.second
+        }
+
+        for (ringFactor in floatArrayOf(0.28f, 0.44f)) {
+            val ringR = minDim * ringFactor
+            for (i in 0 until 8) {
+                val ang = (2.0 * Math.PI * i / 8.0).toFloat()
+                voteRay(cx + ringR * cos(ang), cy + ringR * sin(ang))
             }
         }
 
-        val winningPlane = planeVotes.maxByOrNull { it.value }?.key ?: getActiveRootPlane()
+        // Lower-viewport table rays remain visible underneath wide cakes and tall bottles
+        val lowerY = sH * 0.84f
+        for (frac in floatArrayOf(0.18f, 0.39f, 0.61f, 0.82f)) {
+            voteRay(sW * frac, lowerY)
+        }
+
+        // Prefer the lowest well-supported horizontal plane so the physical table always beats a cake top
+        val winningPlane = if (planeVotes.isNotEmpty()) {
+            val minPlaneY = planeVotes.keys.minOf { it.centerPose.ty() }
+            planeVotes.entries
+                .filter { it.key.centerPose.ty() <= minPlaneY + 0.04f }
+                .maxByOrNull { it.value }?.key
+                ?: planeVotes.maxByOrNull { it.value }?.key
+        } else {
+            activeRoot
+        }
+
         if (winningPlane != null) {
             trackedTablePlane = winningPlane
             val tableY = winningPlane.centerPose.ty()
@@ -621,120 +709,68 @@ class MainActivity : AppCompatActivity() {
         return Pair(null, null)
     }
 
-    private fun measureObjectHeightSync(
-        frame: Frame,
-        tableSurfaceY: Float,
-        centerScreenX: Float,
-        centerScreenY: Float,
-        refWorldX: Float,
-        refWorldZ: Float,
-        radiusMeters: Float
-    ): Float {
+    /**
+     * Synchronously copies ARCore's 16-bit depth image + VIEW->TEXTURE_NORMALIZED affine basis
+     * so mlExecutor can build a true 3D masked point cloud without holding ARCore's Image open.
+     */
+    private fun captureDepthSnapshot(frame: Frame): DepthSnapshot? {
         val sW = sceneView.width.toFloat()
         val sH = sceneView.height.toFloat()
-        if (sW <= 0f || sH <= 0f) return 0f
+        if (sW <= 0f || sH <= 0f) return null
 
-        val invVp = FloatArray(16)
-        val hasInvVp = Matrix.invertM(invVp, 0, frameVpMatrix, 0)
+        var depthImg: Image? = null
+        return try {
+            depthImg = frame.acquireDepthImage16Bits()
+            val dW = depthImg.width
+            val dH = depthImg.height
+            val plane = depthImg.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            val pixStride = plane.pixelStride
 
-        if (hasInvVp) {
-            var depthImg: Image? = null
-            try {
-                depthImg = frame.acquireDepthImage16Bits()
-                val dW = depthImg.width
-                val dH = depthImg.height
-                val plane = depthImg.planes[0]
-                val buf = plane.buffer
-                val rowStride = plane.rowStride
-                val pixStride = plane.pixelStride
+            val viewBasis = floatArrayOf(0f, 0f, sW, 0f, 0f, sH)
+            val texBasis = FloatArray(6)
+            frame.transformCoordinates2d(
+                Coordinates2d.VIEW, viewBasis,
+                Coordinates2d.TEXTURE_NORMALIZED, texBasis
+            )
 
-                val minDim = min(sW, sH)
-                val sampleR = minDim * 0.14f
-                val grid = 5
-                val viewPts = FloatArray(grid * grid * 2)
-                val texPts = FloatArray(grid * grid * 2)
-                var idx = 0
-                for (gy in 0 until grid) {
-                    val fy = (gy / (grid - 1f)) * 2f - 1f
-                    val sy = (centerScreenY + fy * sampleR).coerceIn(8f, sH - 9f)
-                    for (gx in 0 until grid) {
-                        val fx = (gx / (grid - 1f)) * 2f - 1f
-                        val sx = (centerScreenX + fx * sampleR).coerceIn(8f, sW - 9f)
-                        viewPts[idx++] = sx
-                        viewPts[idx++] = sy
-                    }
+            val ox = texBasis[0]
+            val oy = texBasis[1]
+            val uxX = (texBasis[2] - ox) / sW
+            val uxY = (texBasis[3] - oy) / sW
+            val uyX = (texBasis[4] - ox) / sH
+            val uyY = (texBasis[5] - oy) / sH
+
+            val depthMm = IntArray(dW * dH)
+            var outIdx = 0
+            for (y in 0 until dH) {
+                val rowOff = y * rowStride
+                for (x in 0 until dW) {
+                    val off = rowOff + x * pixStride
+                    val lo = buf.get(off).toInt() and 0xFF
+                    val hi = buf.get(off + 1).toInt() and 0xFF
+                    depthMm[outIdx++] = lo or (hi shl 8)
                 }
-
-                frame.transformCoordinates2d(
-                    Coordinates2d.VIEW, viewPts,
-                    Coordinates2d.TEXTURE_NORMALIZED, texPts
-                )
-
-                val camPose = frame.camera.pose
-                val camFwdX = -camPose.zAxis[0]
-                val camFwdY = -camPose.zAxis[1]
-                val camFwdZ = -camPose.zAxis[2]
-
-                val heights = mutableListOf<Float>()
-                for (i in 0 until (grid * grid)) {
-                    val dx = (texPts[i * 2] * dW).toInt().coerceIn(0, dW - 1)
-                    val dy = (texPts[i * 2 + 1] * dH).toInt().coerceIn(0, dH - 1)
-                    val offset = dy * rowStride + dx * pixStride
-                    val lo = buf.get(offset).toInt() and 0xFF
-                    val hi = buf.get(offset + 1).toInt() and 0xFF
-                    val depthMm = lo or (hi shl 8)
-                    if (depthMm !in 120..1200) continue
-
-                    val depthM = depthMm * 0.001f
-                    val sx = viewPts[i * 2]
-                    val sy = viewPts[i * 2 + 1]
-                    val ray = unprojectScreenRay(sx, sy, sW, sH, invVp) ?: continue
-                    val cosTheta = ray[3] * camFwdX + ray[4] * camFwdY + ray[5] * camFwdZ
-                    if (cosTheta <= 0.25f) continue
-
-                    val rayDist = depthM / cosTheta
-                    val wy = ray[1] + rayDist * ray[4]
-                    val hAboveTable = wy - tableSurfaceY
-                    if (hAboveTable in 0.010f..0.32f) {
-                        heights.add(hAboveTable)
-                    }
-                }
-
-                if (heights.size >= 4) {
-                    heights.sort()
-                    val p85 = heights[(heights.size * 0.85f).toInt().coerceAtMost(heights.lastIndex)]
-                    return (p85 * 1.12f).coerceIn(0.028f, 0.28f)
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try { depthImg?.close() } catch (_: Exception) {}
             }
+
+            val camPose = frame.camera.pose
+            DepthSnapshot(
+                width = dW,
+                height = dH,
+                depthMm = depthMm,
+                ox = ox, oy = oy,
+                uxX = uxX, uxY = uxY,
+                uyX = uyX, uyY = uyY,
+                camFwdX = -camPose.zAxis[0],
+                camFwdY = -camPose.zAxis[1],
+                camFwdZ = -camPose.zAxis[2]
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { depthImg?.close() } catch (_: Exception) {}
         }
-
-        try {
-            val pc = frame.acquirePointCloud()
-            val pBuf = pc.points
-            val pCount = pBuf.remaining() / 4
-            var maxY = 0f
-            var validPts = 0
-            val lim = radiusMeters.coerceIn(0.06f, 0.25f)
-            for (p in 0 until pCount) {
-                if (pBuf.get(p * 4 + 3) < 0.20f) continue
-                val px = pBuf.get(p * 4) - refWorldX
-                val py = pBuf.get(p * 4 + 1) - tableSurfaceY
-                val pz = pBuf.get(p * 4 + 2) - refWorldZ
-                if (py in 0.008f..0.30f && sqrt(px * px + pz * pz) <= lim) {
-                    if (py > maxY) maxY = py
-                    validPts++
-                }
-            }
-            pc.close()
-            if (validPts >= 3 && maxY > 0.012f) {
-                return (maxY * 1.15f).coerceIn(0.028f, 0.25f)
-            }
-        } catch (_: Exception) {}
-
-        return 0f
     }
 
     private fun createStabilizedTableAnchor(x: Float, y: Float, z: Float): Anchor? {
@@ -815,16 +851,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // PHASE 1: PAUSE-TRIGGERED AUTO-SNAP MAGICTOUCH (WORLD-PINNED AT 60 FPS)
+    // PHASE 1: PAUSE-TRIGGERED AUTO-SNAP MAGICTOUCH (FULL VIEWPORT + 3D DEPTH)
     // =========================================================================
-    private data class MagicTouch3DFit(
-        val worldX: Float,
-        val worldZ: Float,
-        val widthM: Float,
-        val depthM: Float,
-        val headingRad: Float
-    )
-
     private fun triggerAutoSnapMagicTouch(frame: Frame, tablePose: Pose) {
         val sW = sceneView.width
         val sH = sceneView.height
@@ -851,21 +879,12 @@ class MainActivity : AppCompatActivity() {
         val snapFwdY = -camPose.zAxis[1]
         val snapFwdZ = -camPose.zAxis[2]
 
-        val measuredHeightM = measureObjectHeightSync(
-            frame, tableY, sW * 0.5f, sH * 0.5f, aimWorldX, aimWorldZ, 0.14f
-        )
+        val depthSnap = captureDepthSnapshot(frame)
+        val lbSpec = computeLetterboxSpec(sW, sH)
 
-        val targetW: Int
-        val targetH: Int
-        if (sW <= sH) {
-            targetW = mtInW
-            targetH = max(mtInH, (mtInW.toFloat() * sH / sW).roundToInt())
-        } else {
-            targetH = mtInH
-            targetW = max(mtInW, (mtInH.toFloat() * sW / sH).roundToInt())
-        }
-        if (preLockCopyBmp == null || preLockCopyBmp!!.width != targetW || preLockCopyBmp!!.height != targetH) {
-            preLockCopyBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        // PixelCopy directly to the exact letterboxed viewport size (zero top/bottom cropping!)
+        if (preLockCopyBmp == null || preLockCopyBmp!!.width != lbSpec.drawW || preLockCopyBmp!!.height != lbSpec.drawH) {
+            preLockCopyBmp = Bitmap.createBitmap(lbSpec.drawW, lbSpec.drawH, Bitmap.Config.ARGB_8888)
         }
         val destBmp = preLockCopyBmp!!
 
@@ -880,37 +899,24 @@ class MainActivity : AppCompatActivity() {
 
                 val bmpCopy = destBmp.copy(Bitmap.Config.ARGB_8888, false)
                 mlExecutor.execute {
-                    var squareSmall: Bitmap? = null
                     try {
                         val interp = magicTouchInterpreter ?: return@execute
                         if (isBoxPlaced) return@execute
 
                         val t0 = System.currentTimeMillis()
-                        val minDimSmall = min(bmpCopy.width, bmpCopy.height)
-                        val cropXSmall = (bmpCopy.width - minDimSmall) / 2
-                        val cropYSmall = (bmpCopy.height - minDimSmall) / 2
-                        squareSmall = Bitmap.createBitmap(bmpCopy, cropXSmall, cropYSmall, minDimSmall, minDimSmall)
-
-                        val minDimFull = min(sW, sH).toFloat()
-                        val cropXFull = (sW - minDimFull) * 0.5f
-                        val cropYFull = (sH - minDimFull) * 0.5f
-                        val estHeight = if (measuredHeightM > 0.015f) measuredHeightM else 0.045f
-
                         val fit = runMagicTouchSolveOnWorker(
                             interp = interp,
-                            squareBmp = squareSmall,
-                            normKeyX = 0.5f,
-                            normKeyY = 0.5f,
-                            cropXFull = cropXFull,
-                            cropYFull = cropYFull,
-                            minDimFull = minDimFull,
+                            viewportBmp = bmpCopy,
+                            lbSpec = lbSpec,
+                            promptScreenX = sW * 0.5f,
+                            promptScreenY = sH * 0.5f,
                             sWidth = sW.toFloat(),
                             sHeight = sH.toFloat(),
                             invVpMatrix = snapInvVp,
                             tableY = tableY,
-                            estHeightM = estHeight,
                             camX = snapCamX,
-                            camZ = snapCamZ
+                            camZ = snapCamZ,
+                            depthSnap = depthSnap
                         )
                         lastSnapLatencyMs = System.currentTimeMillis() - t0
 
@@ -921,7 +927,7 @@ class MainActivity : AppCompatActivity() {
                                 (liveCamY - snapCamY).pow(2) +
                                 (liveCamZ - snapCamZ).pow(2)
                         )
-                        if (rotDot < 0.94f || camShift > 0.10f) {
+                        if (rotDot < 0.94f || camShift > 0.12f) {
                             return@execute
                         }
 
@@ -929,12 +935,6 @@ class MainActivity : AppCompatActivity() {
                             if (isBoxPlaced) return@runOnUiThread
 
                             if (fit != null) {
-                                val targetH = if (measuredHeightM > 0.015f) {
-                                    measuredHeightM
-                                } else {
-                                    (min(fit.widthM, fit.depthM) * 0.45f).coerceIn(0.03f, 0.14f)
-                                }
-
                                 val newPin = createStabilizedTableAnchor(fit.worldX, tableY, fit.worldZ)
                                 try { preLockAnchor?.detach() } catch (_: Exception) {}
                                 preLockAnchor = newPin
@@ -953,14 +953,14 @@ class MainActivity : AppCompatActivity() {
 
                                 liveWidth = fit.widthM
                                 liveDepth = fit.depthM
-                                liveHeight = targetH
+                                liveHeight = fit.heightM
                                 liveAzimuth = fit.headingRad
                                 hasLiveCling = true
                                 hasFailedSpot = false
                                 dwellProgress = 1f
 
                                 val yawDeg = Math.toDegrees(liveAzimuth.toDouble()).roundToInt()
-                                logDebug("✓ Auto-Snapped (${lastSnapLatencyMs}ms): ${(liveWidth * 100).roundToInt()}×${(liveDepth * 100).roundToInt()}×${(liveHeight * 100).roundToInt()}cm | Yaw:${yawDeg}°")
+                                logDebug("✓ Auto-Snapped [${fit.solverMode}] (${lastSnapLatencyMs}ms): ${(liveWidth * 100).roundToInt()}×${(liveDepth * 100).roundToInt()}×${(liveHeight * 100).roundToInt()}cm | Yaw:${yawDeg}°")
                                 try {
                                     toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 60)
                                 } catch (_: Exception) {}
@@ -977,7 +977,6 @@ class MainActivity : AppCompatActivity() {
                     } catch (e: Exception) {
                         logDebug("⚠️ Auto-Snap Err: ${e.message}")
                     } finally {
-                        try { squareSmall?.recycle() } catch (_: Exception) {}
                         try { bmpCopy.recycle() } catch (_: Exception) {}
                         isAutoSnapRunning = false
                     }
@@ -1054,7 +1053,6 @@ class MainActivity : AppCompatActivity() {
         val camPose = frame.camera.pose
         overlayView.updateLockedSnapshot(vpMat, snapshotAnchorPose, camPose)
 
-        // Project the pinned 3D reticle center into the lock frame so MagicTouch inspects the exact asset
         val projectedCenter = if (usedAutoSnap) {
             projectWorldToScreen(
                 snapshotAnchorPose.tx(),
@@ -1065,20 +1063,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             null
         }
-        val promptScreenX = projectedCenter?.x ?: (sW * 0.5f)
-        val promptScreenY = projectedCenter?.y ?: (sH * 0.5f)
+        val promptScreenX = (projectedCenter?.x ?: (sW * 0.5f)).coerceIn(sW * 0.10f, sW * 0.90f)
+        val promptScreenY = (projectedCenter?.y ?: (sH * 0.5f)).coerceIn(sH * 0.10f, sH * 0.90f)
 
-        // Re-measure physical height at the lock camera pose
-        val lockHeightM = measureObjectHeightSync(
-            frame, tableY, promptScreenX, promptScreenY,
-            snapshotAnchorPose.tx(), snapshotAnchorPose.tz(),
-            max(prismWidth, prismDepth) * 0.7f
-        )
-        if (lockHeightM > 0.015f) {
-            prismHeight = lockHeightM
-        }
+        val depthSnap = captureDepthSnapshot(frame)
 
-        // Always run a fresh post-lock MagicTouch inspection pass to correct orientation & fit
+        // Always run a fresh post-lock MagicTouch inspection pass to refine orientation, fit & height
         runPostLockMagicTouchRefine(
             invVpMatrix = invVpMat,
             tableY = tableY,
@@ -1086,7 +1076,7 @@ class MainActivity : AppCompatActivity() {
             camZ = camPose.tz(),
             promptScreenX = promptScreenX,
             promptScreenY = promptScreenY,
-            seedHeightM = prismHeight
+            depthSnap = depthSnap
         )
 
         actionButton.visibility = View.GONE
@@ -1111,67 +1101,55 @@ class MainActivity : AppCompatActivity() {
         camZ: Float,
         promptScreenX: Float,
         promptScreenY: Float,
-        seedHeightM: Float
+        depthSnap: DepthSnapshot?
     ) {
-        val sWidth = sceneView.width
-        val sHeight = sceneView.height
-        if (sWidth <= 0 || sHeight <= 0) return
+        val sW = sceneView.width
+        val sH = sceneView.height
+        if (sW <= 0 || sH <= 0) return
 
-        val bitmap = Bitmap.createBitmap(sWidth, sHeight, Bitmap.Config.ARGB_8888)
+        val lbSpec = computeLetterboxSpec(sW, sH)
+        val bitmap = Bitmap.createBitmap(lbSpec.drawW, lbSpec.drawH, Bitmap.Config.ARGB_8888)
         PixelCopy.request(
             sceneView as SurfaceView,
             bitmap,
             PixelCopy.OnPixelCopyFinishedListener { copyResult ->
                 if (copyResult == PixelCopy.SUCCESS) {
                     mlExecutor.execute {
-                        var squareBmp: Bitmap? = null
                         try {
                             val interp = magicTouchInterpreter ?: return@execute
                             val t0 = System.currentTimeMillis()
 
-                            val minDim = min(bitmap.width, bitmap.height)
-                            val cropX = (bitmap.width - minDim) / 2f
-                            val cropY = (bitmap.height - minDim) / 2f
-                            squareBmp = Bitmap.createBitmap(bitmap, cropX.toInt(), cropY.toInt(), minDim, minDim)
-
-                            val normPromptX = ((promptScreenX - cropX) / minDim).coerceIn(0.15f, 0.85f)
-                            val normPromptY = ((promptScreenY - cropY) / minDim).coerceIn(0.15f, 0.85f)
-
                             // Pass 1: Inspect the exact object inside the locked reticle
                             var fit = runMagicTouchSolveOnWorker(
                                 interp = interp,
-                                squareBmp = squareBmp,
-                                normKeyX = normPromptX,
-                                normKeyY = normPromptY,
-                                cropXFull = cropX,
-                                cropYFull = cropY,
-                                minDimFull = minDim.toFloat(),
-                                sWidth = sWidth.toFloat(),
-                                sHeight = sHeight.toFloat(),
+                                viewportBmp = bitmap,
+                                lbSpec = lbSpec,
+                                promptScreenX = promptScreenX,
+                                promptScreenY = promptScreenY,
+                                sWidth = sW.toFloat(),
+                                sHeight = sH.toFloat(),
                                 invVpMatrix = invVpMatrix,
                                 tableY = tableY,
-                                estHeightM = seedHeightM,
                                 camX = camX,
-                                camZ = camZ
+                                camZ = camZ,
+                                depthSnap = depthSnap
                             )
 
                             // Pass 2 (Fallback): Retry at exact screen center if projected prompt missed
-                            if (fit == null && (abs(normPromptX - 0.5f) > 0.02f || abs(normPromptY - 0.5f) > 0.02f)) {
+                            if (fit == null && (abs(promptScreenX - sW * 0.5f) > 12f || abs(promptScreenY - sH * 0.5f) > 12f)) {
                                 fit = runMagicTouchSolveOnWorker(
                                     interp = interp,
-                                    squareBmp = squareBmp,
-                                    normKeyX = 0.5f,
-                                    normKeyY = 0.5f,
-                                    cropXFull = cropX,
-                                    cropYFull = cropY,
-                                    minDimFull = minDim.toFloat(),
-                                    sWidth = sWidth.toFloat(),
-                                    sHeight = sHeight.toFloat(),
+                                    viewportBmp = bitmap,
+                                    lbSpec = lbSpec,
+                                    promptScreenX = sW * 0.5f,
+                                    promptScreenY = sH * 0.5f,
+                                    sWidth = sW.toFloat(),
+                                    sHeight = sH.toFloat(),
                                     invVpMatrix = invVpMatrix,
                                     tableY = tableY,
-                                    estHeightM = seedHeightM,
                                     camX = camX,
-                                    camZ = camZ
+                                    camZ = camZ,
+                                    depthSnap = depthSnap
                                 )
                             }
 
@@ -1193,6 +1171,7 @@ class MainActivity : AppCompatActivity() {
                                     initialAzimuth = lockedFit.headingRad
                                     prismWidth = lockedFit.widthM
                                     prismDepth = lockedFit.depthM
+                                    prismHeight = lockedFit.heightM
                                     updateScaleLabels()
                                     requestOverlayRedraw()
 
@@ -1200,7 +1179,7 @@ class MainActivity : AppCompatActivity() {
                                     val dCm = (prismDepth * 100).roundToInt()
                                     val hCm = (prismHeight * 100).roundToInt()
                                     val yawDeg = Math.toDegrees(lockedFit.headingRad.toDouble()).roundToInt()
-                                    logDebug("✓ Post-Lock MagicTouch Refined (${elapsed}ms): ${wCm}×${dCm}×${hCm}cm | Yaw:${yawDeg}°")
+                                    logDebug("✓ Post-Lock [${lockedFit.solverMode}] (${elapsed}ms): ${wCm}×${dCm}×${hCm}cm | Yaw:${yawDeg}°")
                                     Toast.makeText(
                                         this@MainActivity,
                                         "✓ MagicTouch Aligned: ${wCm}×${dCm}×${hCm}cm",
@@ -1213,57 +1192,209 @@ class MainActivity : AppCompatActivity() {
                         } catch (e: Exception) {
                             logDebug("❌ Post-Lock MagicTouch Err: ${e.javaClass.simpleName}: ${e.message}")
                         } finally {
-                            try { squareBmp?.recycle() } catch (_: Exception) {}
                             try { bitmap.recycle() } catch (_: Exception) {}
                         }
                     }
+                } else {
+                    try { bitmap.recycle() } catch (_: Exception) {}
                 }
             },
             mainHandler
         )
     }
 
-    /**
-     * Runs magic_touch.tflite, extracts the prompted object's outer boundary cells,
-     * unprojects those contour points directly onto the horizontal 3D table mid-plane (XZ),
-     * and solves a 1° Rotating-Calipers minimum-area bounding box in true metric 3D XZ space
-     * so perspective tilt never skews the box orientation.
-     */
+    // =========================================================================
+    // LETTERBOXED MAGICTOUCH + 3D MASKED DEPTH CLOUD + DUAL HEIGHT SOLVER
+    // =========================================================================
+    private fun solveRotatedXZBox(
+        wxList: List<Float>,
+        wzList: List<Float>,
+        camX: Float,
+        camZ: Float,
+        margin: Float
+    ): FloatArray? {
+        val count = wxList.size
+        if (count < 8) return null
+
+        var sumWX = 0f
+        var sumWZ = 0f
+        for (i in 0 until count) {
+            sumWX += wxList[i]
+            sumWZ += wzList[i]
+        }
+        val barWX = sumWX / count
+        val barWZ = sumWZ / count
+
+        var bestArea = Float.MAX_VALUE
+        var bestRad = 0f
+        for (deg in 0 until 90) {
+            val rad = Math.toRadians(deg.toDouble()).toFloat()
+            val c = cos(rad); val s = sin(rad)
+            var min1 = Float.MAX_VALUE; var max1 = -Float.MAX_VALUE
+            var min2 = Float.MAX_VALUE; var max2 = -Float.MAX_VALUE
+
+            for (i in 0 until count) {
+                val dx = wxList[i] - barWX
+                val dz = wzList[i] - barWZ
+                val p1 = dx * c + dz * s
+                val p2 = -dx * s + dz * c
+                if (p1 < min1) min1 = p1
+                if (p1 > max1) max1 = p1
+                if (p2 < min2) min2 = p2
+                if (p2 > max2) max2 = p2
+            }
+            val area = (max1 - min1).coerceAtLeast(0.015f) * (max2 - min2).coerceAtLeast(0.015f)
+            if (area < bestArea) {
+                bestArea = area
+                bestRad = rad
+            }
+        }
+
+        val u1X = cos(bestRad); val u1Z = sin(bestRad)
+        val u2X = -u1Z; val u2Z = u1X
+
+        var min1 = Float.MAX_VALUE; var max1 = -Float.MAX_VALUE
+        var min2 = Float.MAX_VALUE; var max2 = -Float.MAX_VALUE
+        for (i in 0 until count) {
+            val dx = wxList[i] - barWX
+            val dz = wzList[i] - barWZ
+            val p1 = dx * u1X + dz * u1Z
+            val p2 = dx * u2X + dz * u2Z
+            if (p1 < min1) min1 = p1
+            if (p1 > max1) max1 = p1
+            if (p2 < min2) min2 = p2
+            if (p2 > max2) max2 = p2
+        }
+
+        val span1 = (max1 - min1).coerceIn(0.035f, 1.15f)
+        val span2 = (max2 - min2).coerceIn(0.035f, 1.15f)
+        val mid1 = (min1 + max1) * 0.5f
+        val mid2 = (min2 + max2) * 0.5f
+
+        val centerWX = barWX + mid1 * u1X + mid2 * u2X
+        val centerWZ = barWZ + mid1 * u1Z + mid2 * u2Z
+
+        val camAngle = atan2(camX - centerWX, camZ - centerWZ)
+        val camDirX = sin(camAngle); val camDirZ = cos(camAngle)
+
+        val dot0 = u1X * camDirX + u1Z * camDirZ
+        val dot1 = -dot0
+        val dot2 = u2X * camDirX + u2Z * camDirZ
+        val dot3 = -dot2
+
+        val dots = floatArrayOf(dot0, dot1, dot2, dot3)
+        var bestIdx = 0
+        var maxDot = -Float.MAX_VALUE
+        for (i in 0 until 4) {
+            if (dots[i] > maxDot) { maxDot = dots[i]; bestIdx = i }
+        }
+
+        val finalWidth: Float
+        val finalDepth: Float
+        val headingAngle: Float
+
+        when (bestIdx) {
+            0 -> {
+                finalDepth = (span1 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                finalWidth = (span2 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                headingAngle = atan2(u1X, u1Z)
+            }
+            1 -> {
+                finalDepth = (span1 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                finalWidth = (span2 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                headingAngle = atan2(-u1X, -u1Z)
+            }
+            2 -> {
+                finalDepth = (span2 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                finalWidth = (span1 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                headingAngle = atan2(u2X, u2Z)
+            }
+            else -> {
+                finalDepth = (span2 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                finalWidth = (span1 * margin + 0.006f).coerceIn(0.04f, 1.20f)
+                headingAngle = atan2(-u2X, -u2Z)
+            }
+        }
+
+        // Half-extent along the horizontal camera-to-object vector (for back-plane silhouette height)
+        val halfExtentAlongCam = (span1 * 0.5f) * abs(dot0) + (span2 * 0.5f) * abs(dot2)
+
+        return floatArrayOf(centerWX, centerWZ, finalWidth, finalDepth, headingAngle, halfExtentAlongCam)
+    }
+
+    private fun computeBackPlaneSilhouetteHeight(
+        topSX: Float, topSY: Float,
+        sWidth: Float, sHeight: Float,
+        invVpMatrix: FloatArray,
+        tableY: Float,
+        centerWX: Float, centerWZ: Float,
+        camX: Float, camZ: Float,
+        halfExtentAlongCam: Float
+    ): Float {
+        val ray = unprojectScreenRay(topSX, topSY, sWidth, sHeight, invVpMatrix) ?: return 0f
+        val toCamX = camX - centerWX
+        val toCamZ = camZ - centerWZ
+        val horizDist = sqrt(toCamX * toCamX + toCamZ * toCamZ)
+        if (horizDist < 0.05f) return 0f
+
+        val nX = toCamX / horizDist
+        val nZ = toCamZ / horizDist
+
+        // Reject near-overhead camera poses (> ~75° tilt) where vertical plane intersection amplifies noise
+        val denom = ray[3] * nX + ray[5] * nZ
+        if (abs(denom) < 0.25f) return 0f
+
+        val backOffset = halfExtentAlongCam * 0.88f
+        val backX = centerWX - nX * backOffset
+        val backZ = centerWZ - nZ * backOffset
+
+        val t = ((backX - ray[0]) * nX + (backZ - ray[2]) * nZ) / denom
+        if (t <= 0.08f || t > 4.5f) return 0f
+
+        val topY = ray[1] + t * ray[4]
+        val h = topY - tableY
+        return if (h in 0.02f..0.85f) h else 0f
+    }
+
     private fun runMagicTouchSolveOnWorker(
         interp: Interpreter,
-        squareBmp: Bitmap,
-        normKeyX: Float,
-        normKeyY: Float,
-        cropXFull: Float,
-        cropYFull: Float,
-        minDimFull: Float,
+        viewportBmp: Bitmap,
+        lbSpec: LetterboxSpec,
+        promptScreenX: Float,
+        promptScreenY: Float,
         sWidth: Float,
         sHeight: Float,
         invVpMatrix: FloatArray,
         tableY: Float,
-        estHeightM: Float,
         camX: Float,
-        camZ: Float
+        camZ: Float,
+        depthSnap: DepthSnapshot?
     ): MagicTouch3DFit? {
-        val scaled = if (squareBmp.width == mtInW && squareBmp.height == mtInH) {
-            squareBmp
-        } else {
-            Bitmap.createScaledBitmap(squareBmp, mtInW, mtInH, true)
+        val lbBmp = mtLetterboxBmp ?: Bitmap.createBitmap(mtInW, mtInH, Bitmap.Config.ARGB_8888).also {
+            mtLetterboxBmp = it
+            mtLetterboxCanvas = Canvas(it)
         }
+        val lbCanvas = mtLetterboxCanvas ?: Canvas(lbBmp).also { mtLetterboxCanvas = it }
+
+        // Blit full viewport into the centered letterboxed 512x512 canvas (zero portrait slicing)
+        lbCanvas.drawColor(Color.BLACK)
+        lbCanvas.drawBitmap(viewportBmp, lbSpec.padX.toFloat(), lbSpec.padY.toFloat(), null)
 
         val pixCount = mtInW * mtInH
         val pixels = mtPixelBuf ?: IntArray(pixCount).also { mtPixelBuf = it }
-        scaled.getPixels(pixels, 0, mtInW, 0, 0, mtInW, mtInH)
-        if (scaled !== squareBmp) scaled.recycle()
+        lbBmp.getPixels(pixels, 0, mtInW, 0, 0, mtInW, mtInH)
 
         val inputBuf = mtInputBuf ?: return null
         val outputBuf = mtOutputBuf ?: return null
         inputBuf.clear()
 
-        val useCenterGauss = abs(normKeyX - 0.5f) < 0.002f && abs(normKeyY - 0.5f) < 0.002f && centerGaussMap != null
-        val keyPxX = normKeyX * mtInW
-        val keyPxY = normKeyY * mtInH
-        val invTwoSigmaSq = 1.0f / (2.0f * 12.0f * 12.0f)
+        val keyPxX = lbSpec.padX + (promptScreenX / sWidth) * lbSpec.drawW
+        val keyPxY = lbSpec.padY + (promptScreenY / sHeight) * lbSpec.drawH
+        val normKeyX = (keyPxX / mtInW).coerceIn(0.05f, 0.95f)
+        val normKeyY = (keyPxY / mtInH).coerceIn(0.05f, 0.95f)
+
+        val useCenterGauss = abs(normKeyX - 0.5f) < 0.004f && abs(normKeyY - 0.5f) < 0.004f && centerGaussMap != null
+        val invTwoSigmaSq = 1.0f / (2.0f * 10.5f * 10.5f)
         val inv255 = 1.0f / 255.0f
 
         if (mtInType == DataType.FLOAT32) {
@@ -1354,24 +1485,38 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val seedX = (normKeyX * mW).toInt().coerceIn(8, mW - 9)
-        val seedY = (normKeyY * mH).toInt().coerceIn(8, mH - 9)
+        // Active viewport bounds inside the output mask (strictly excludes black letterbox bars)
+        val mMinX = ((lbSpec.padX.toFloat() / mtInW) * mW).roundToInt().coerceIn(0, mW - 8)
+        val mMaxX = (((lbSpec.padX + lbSpec.drawW).toFloat() / mtInW) * mW).roundToInt().coerceIn(mMinX + 8, mW)
+        val mMinY = ((lbSpec.padY.toFloat() / mtInH) * mH).roundToInt().coerceIn(0, mH - 8)
+        val mMaxY = (((lbSpec.padY + lbSpec.drawH).toFloat() / mtInH) * mH).roundToInt().coerceIn(mMinY + 8, mH)
+        val mActW = (mMaxX - mMinX).coerceAtLeast(8)
+        val mActH = (mMaxY - mMinY).coerceAtLeast(8)
+
+        val seedX = (normKeyX * mW).toInt().coerceIn(mMinX + 4, mMaxX - 5)
+        val seedY = (normKeyY * mH).toInt().coerceIn(mMinY + 4, mMaxY - 5)
         var seedSum = 0f; var seedCnt = 0
-        for (dy in -4..4) {
-            for (dx in -4..4) {
+        for (dy in -3..3) {
+            for (dx in -3..3) {
                 seedSum += scoreAt(seedX + dx, seedY + dy)
                 seedCnt++
             }
         }
         val seedMean = seedSum / seedCnt
 
+        // Sample border mean strictly along the active viewport perimeter
         var borderSum = 0f; var borderCnt = 0
-        for (x in 0 until mW step 4) {
-            borderSum += scoreAt(x, 2) + scoreAt(x, mH - 3)
+        val bTopY = (mMinY + 2).coerceIn(0, mH - 1)
+        val bBotY = (mMaxY - 3).coerceIn(0, mH - 1)
+        val bLeftX = (mMinX + 2).coerceIn(0, mW - 1)
+        val bRightX = (mMaxX - 3).coerceIn(0, mW - 1)
+
+        for (x in bLeftX..bRightX step 4) {
+            borderSum += scoreAt(x, bTopY) + scoreAt(x, bBotY)
             borderCnt += 2
         }
-        for (y in 0 until mH step 4) {
-            borderSum += scoreAt(2, y) + scoreAt(mW - 3, y)
+        for (y in bTopY..bBotY step 4) {
+            borderSum += scoreAt(bLeftX, y) + scoreAt(bRightX, y)
             borderCnt += 2
         }
         val borderMean = borderSum / borderCnt.coerceAtLeast(1)
@@ -1381,19 +1526,20 @@ class MainActivity : AppCompatActivity() {
         val thresh = borderMean + (seedMean - borderMean) * 0.48f
         val seedIsHigher = seedMean > borderMean
 
+        // Map 128x128 grid strictly to the active viewport rectangle (0..sWidth, 0..sHeight)
         val gSize = 128
         val gridMask = BooleanArray(gSize * gSize)
         for (gy in 1 until gSize - 1) {
-            val my = (gy * mH) / gSize
+            val my = (mMinY + (gy * mActH) / gSize).coerceIn(mMinY, mMaxY - 1)
             for (gx in 1 until gSize - 1) {
-                val mx = (gx * mW) / gSize
+                val mx = (mMinX + (gx * mActW) / gSize).coerceIn(mMinX, mMaxX - 1)
                 val s = scoreAt(mx, my)
                 gridMask[gy * gSize + gx] = if (seedIsHigher) (s >= thresh) else (s <= thresh)
             }
         }
 
-        val seedGX = (normKeyX * gSize).toInt().coerceIn(4, gSize - 5)
-        val seedGY = (normKeyY * gSize).toInt().coerceIn(4, gSize - 5)
+        val seedGX = ((promptScreenX / sWidth) * gSize).toInt().coerceIn(4, gSize - 5)
+        val seedGY = ((promptScreenY / sHeight) * gSize).toInt().coerceIn(4, gSize - 5)
         var startIdx = -1
         var bestDist = Int.MAX_VALUE
         for (gy in (seedGY - 8)..(seedGY + 8)) {
@@ -1417,6 +1563,8 @@ class MainActivity : AppCompatActivity() {
         val compCells = mutableListOf<Int>()
         var touchesLeft = false; var touchesRight = false
         var touchesTop = false; var touchesBottom = false
+        var minSX = Float.MAX_VALUE; var maxSX = -Float.MAX_VALUE
+        var minSY = Float.MAX_VALUE; var maxSY = -Float.MAX_VALUE
 
         while (!queue.isEmpty()) {
             val curr = queue.removeFirst()
@@ -1427,6 +1575,13 @@ class MainActivity : AppCompatActivity() {
             if (cx >= gSize - 3) touchesRight = true
             if (cy <= 2) touchesTop = true
             if (cy >= gSize - 3) touchesBottom = true
+
+            val sx = ((cx + 0.5f) / gSize) * sWidth
+            val sy = ((cy + 0.5f) / gSize) * sHeight
+            if (sx < minSX) minSX = sx
+            if (sx > maxSX) maxSX = sx
+            if (sy < minSY) minSY = sy
+            if (sy > maxSY) maxSY = sy
 
             compCells.add(curr)
 
@@ -1444,144 +1599,272 @@ class MainActivity : AppCompatActivity() {
         }
 
         val compCount = compCells.size
+        val totalGrid = gSize * gSize
         val edgeCount = (if (touchesLeft) 1 else 0) + (if (touchesRight) 1 else 0) +
             (if (touchesTop) 1 else 0) + (if (touchesBottom) 1 else 0)
-        if (compCount < 25 || compCount > (gSize * gSize * 0.65f).toInt() || edgeCount >= 3) {
+
+        // Allow large cakes filling up to 78% of viewport, while rejecting blank-table floods
+        if (compCount < 20 || compCount > (totalGrid * 0.78f).toInt() ||
+            edgeCount >= 4 || (edgeCount >= 3 && compCount > (totalGrid * 0.56f).toInt())
+        ) {
             return null
         }
 
-        // Unproject outer contour cells directly onto the horizontal 3D table mid-plane (XZ)
-        val midPlaneY = tableY + estHeightM * 0.5f
-        val wxList = mutableListOf<Float>()
-        val wzList = mutableListOf<Float>()
-        var sumWX = 0f
-        var sumWZ = 0f
-        val useAllCells = compCount < 120
+        // Separate outer contour cells and extract top silhouette cluster
+        val contourSX = mutableListOf<Float>()
+        val contourSY = mutableListOf<Float>()
+        val useAllForContour = compCount < 120
 
         for (cell in compCells) {
             val cx = cell % gSize
             val cy = cell / gSize
-            if (!useAllCells) {
+            if (!useAllForContour) {
                 val isInterior = visited[cell - 1] && visited[cell + 1] &&
                     visited[cell - gSize] && visited[cell + gSize]
                 if (isInterior) continue
             }
-            val sx = cropXFull + ((cx + 0.5f) / gSize) * minDimFull
-            val sy = cropYFull + ((cy + 0.5f) / gSize) * minDimFull
-            val pt3d = intersectScreenRayWithHorizontalPlane(sx, sy, sWidth, sHeight, invVpMatrix, midPlaneY) ?: continue
-            wxList.add(pt3d[0])
-            wzList.add(pt3d[2])
-            sumWX += pt3d[0]
-            sumWZ += pt3d[2]
+            contourSX.add(((cx + 0.5f) / gSize) * sWidth)
+            contourSY.add(((cy + 0.5f) / gSize) * sHeight)
         }
+        if (contourSX.size < 10) return null
 
-        val bCount = wxList.size
-        if (bCount < 12) return null
+        val maskScreenW = (maxSX - minSX).coerceAtLeast(10f)
+        val maskScreenH = (maxSY - minSY).coerceAtLeast(10f)
 
-        val barWX = sumWX / bCount
-        val barWZ = sumWZ / bCount
-
-        // True 3D World-Plane (XZ) 1° Rotating-Calipers minimum-area rectangle (zero perspective skew!)
-        var bestArea = Float.MAX_VALUE
-        var bestRad = 0f
-        for (deg in 0 until 90) {
-            val rad = Math.toRadians(deg.toDouble()).toFloat()
-            val c = cos(rad); val s = sin(rad)
-            var min1 = Float.MAX_VALUE; var max1 = -Float.MAX_VALUE
-            var min2 = Float.MAX_VALUE; var max2 = -Float.MAX_VALUE
-
-            for (i in 0 until bCount) {
-                val dx = wxList[i] - barWX
-                val dz = wzList[i] - barWZ
-                val p1 = dx * c + dz * s
-                val p2 = -dx * s + dz * c
-                if (p1 < min1) min1 = p1
-                if (p1 > max1) max1 = p1
-                if (p2 < min2) min2 = p2
-                if (p2 > max2) max2 = p2
-            }
-            val area = (max1 - min1).coerceAtLeast(0.015f) * (max2 - min2).coerceAtLeast(0.015f)
-            if (area < bestArea) {
-                bestArea = area
-                bestRad = rad
+        // Topmost 4% silhouette pixels for clear-glass & tall-object vertical-plane height measurement
+        val topBandLimit = minSY + maskScreenH * 0.04f
+        var topSumX = 0f; var topSumY = 0f; var topCnt = 0
+        for (i in contourSX.indices) {
+            if (contourSY[i] <= topBandLimit) {
+                topSumX += contourSX[i]
+                topSumY += contourSY[i]
+                topCnt++
             }
         }
+        val topSX = if (topCnt > 0) topSumX / topCnt else (minSX + maxSX) * 0.5f
+        val topSY = if (topCnt > 0) topSumY / topCnt else minSY
 
-        // Strictly orthogonal unit axes in 3D world XZ space
-        val u1X = cos(bestRad); val u1Z = sin(bestRad)
-        val u2X = -u1Z; val u2Z = u1X
+        // =====================================================================
+        // STEP 1: BUILD TRUE 3D MASKED DEPTH CLOUD (UP TO 2.5m)
+        // =====================================================================
+        val raw3dPts = mutableListOf<DepthPt3D>()
+        if (depthSnap != null) {
+            val step = if (compCount > 1400) 3 else if (compCount > 500) 2 else 1
+            for (i in 0 until compCount step step) {
+                val cell = compCells[i]
+                val sx = (((cell % gSize) + 0.5f) / gSize) * sWidth
+                val sy = (((cell / gSize) + 0.5f) / gSize) * sHeight
 
-        var min1 = Float.MAX_VALUE; var max1 = -Float.MAX_VALUE
-        var min2 = Float.MAX_VALUE; var max2 = -Float.MAX_VALUE
-        for (i in 0 until bCount) {
-            val dx = wxList[i] - barWX
-            val dz = wzList[i] - barWZ
-            val p1 = dx * u1X + dz * u1Z
-            val p2 = dx * u2X + dz * u2Z
-            if (p1 < min1) min1 = p1
-            if (p1 > max1) max1 = p1
-            if (p2 < min2) min2 = p2
-            if (p2 > max2) max2 = p2
+                val u = depthSnap.ox + sx * depthSnap.uxX + sy * depthSnap.uyX
+                val v = depthSnap.oy + sx * depthSnap.uxY + sy * depthSnap.uyY
+                val dx = (u * depthSnap.width).toInt().coerceIn(0, depthSnap.width - 1)
+                val dy = (v * depthSnap.height).toInt().coerceIn(0, depthSnap.height - 1)
+                val dMm = depthSnap.depthMm[dy * depthSnap.width + dx]
+                if (dMm !in 120..2500) continue
+
+                val ray = unprojectScreenRay(sx, sy, sWidth, sHeight, invVpMatrix) ?: continue
+                val cosTheta = ray[3] * depthSnap.camFwdX + ray[4] * depthSnap.camFwdY + ray[5] * depthSnap.camFwdZ
+                if (cosTheta <= 0.25f) continue
+
+                val rayDist = (dMm * 0.001f) / cosTheta
+                val wx = ray[0] + rayDist * ray[3]
+                val wy = ray[1] + rayDist * ray[4]
+                val wz = ray[2] + rayDist * ray[5]
+                val hAbove = wy - tableY
+
+                if (hAbove in 0.012f..0.95f) {
+                    raw3dPts.add(DepthPt3D(wx, wy, wz, hAbove, rayDist))
+                }
+            }
         }
 
-        val span1 = (max1 - min1).coerceIn(0.035f, 0.45f)
-        val span2 = (max2 - min2).coerceIn(0.035f, 0.45f)
-        val mid1 = (min1 + max1) * 0.5f
-        val mid2 = (min2 + max2) * 0.5f
+        // Reject coarse depth-edge bleed onto distant background walls via ray-distance IQR filtering
+        val clean3dPts = mutableListOf<DepthPt3D>()
+        var depthHeightM = 0f
+        if (raw3dPts.size >= 14) {
+            val sortedDists = raw3dPts.map { it.rayDist }.sorted()
+            val n = sortedDists.size
+            val medDist = sortedDists[n / 2]
+            val iqr = (sortedDists[(n * 3) / 4] - sortedDists[n / 4]).coerceAtLeast(0.08f)
+            val minD = medDist - max(0.26f, iqr * 2.2f)
+            val maxD = medDist + max(0.36f, iqr * 2.5f)
 
-        val centerWorldX = barWX + mid1 * u1X + mid2 * u2X
-        val centerWorldZ = barWZ + mid1 * u1Z + mid2 * u2Z
+            for (pt in raw3dPts) {
+                if (pt.rayDist in minD..maxD) clean3dPts.add(pt)
+            }
 
-        // Choose which of the 4 orthogonal faces points most directly toward the camera as FRONT (+Z)
-        val camAngle = atan2(camX - centerWorldX, camZ - centerWorldZ)
-        val camDirX = sin(camAngle); val camDirZ = cos(camAngle)
-
-        val dot0 = u1X * camDirX + u1Z * camDirZ
-        val dot1 = -dot0
-        val dot2 = u2X * camDirX + u2Z * camDirZ
-        val dot3 = -dot2
-
-        val dots = floatArrayOf(dot0, dot1, dot2, dot3)
-        var bestIdx = 0
-        var maxDot = -Float.MAX_VALUE
-        for (i in 0 until 4) {
-            if (dots[i] > maxDot) { maxDot = dots[i]; bestIdx = i }
+            if (clean3dPts.size >= 12) {
+                val sortedH = clean3dPts.map { it.hAbove }.sorted()
+                val p92 = sortedH[(sortedH.size * 0.92f).toInt().coerceAtMost(sortedH.lastIndex)]
+                depthHeightM = (p92 * 1.04f).coerceIn(0.025f, 0.85f)
+            }
         }
 
-        val margin = 1.06f
-        val finalWidth: Float
-        val finalDepth: Float
-        val headingAngle: Float
+        // =====================================================================
+        // STEP 2: SOLVE 3D FOOTPRINT (DEPTH CLOUD vs. CLEAR-GLASS BASE vs. CONTOUR)
+        // =====================================================================
+        var boxResult: FloatArray? = null
+        var solverMode = "XZ-CONTOUR"
 
-        when (bestIdx) {
-            0 -> {
-                finalDepth = (span1 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                finalWidth = (span2 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                headingAngle = atan2(u1X, u1Z)
+        // Branch A: Tall or Large Opaque Object (perfume bottle, mug, cake, box) -> 3D Depth Cloud XZ
+        if (clean3dPts.size >= 22 && depthHeightM >= 0.075f) {
+            val medX = clean3dPts.map { it.wx }.sorted()[clean3dPts.size / 2]
+            val medZ = clean3dPts.map { it.wz }.sorted()[clean3dPts.size / 2]
+
+            // Trim outermost 4% radial depth speckles before Rotating Calipers
+            val radialSorted = clean3dPts.map { pt ->
+                Pair(pt, (pt.wx - medX).pow(2) + (pt.wz - medZ).pow(2))
+            }.sortedBy { it.second }
+            val keepCount = (radialSorted.size * 0.96f).toInt().coerceAtLeast(14)
+
+            val wxList = mutableListOf<Float>()
+            val wzList = mutableListOf<Float>()
+            for (i in 0 until keepCount) {
+                wxList.add(radialSorted[i].first.wx)
+                wzList.add(radialSorted[i].first.wz)
             }
-            1 -> {
-                finalDepth = (span1 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                finalWidth = (span2 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                headingAngle = atan2(-u1X, -u1Z)
+
+            // Fuse with razor-sharp bottom contact strip on tableY (zero parallax, high 2D edge precision)
+            val bottomBandY = maxSY - maskScreenH * 0.12f
+            for (i in contourSX.indices) {
+                if (contourSY[i] >= bottomBandY) {
+                    val bp = intersectScreenRayWithHorizontalPlane(
+                        contourSX[i], contourSY[i], sWidth, sHeight, invVpMatrix, tableY
+                    ) ?: continue
+                    val distToCloud = sqrt((bp[0] - medX).pow(2) + (bp[2] - medZ).pow(2))
+                    if (distToCloud <= 0.65f) {
+                        wxList.add(bp[0])
+                        wzList.add(bp[2])
+                    }
+                }
             }
-            2 -> {
-                finalDepth = (span2 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                finalWidth = (span1 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                headingAngle = atan2(u2X, u2Z)
+
+            boxResult = solveRotatedXZBox(wxList, wzList, camX, camZ, margin = 1.05f)
+            if (boxResult != null) solverMode = "3D-DEPTH"
+        }
+
+        // Branch B: Tall Clear-Glass Object (depth missed/saw through glass) -> Base-Rim Grounding
+        if (boxResult == null && maskScreenH > maskScreenW * 1.15f) {
+            val baseBandY = maxSY - maskScreenH * 0.18f
+            val baseWX = mutableListOf<Float>()
+            val baseWZ = mutableListOf<Float>()
+            for (i in contourSX.indices) {
+                if (contourSY[i] >= baseBandY) {
+                    val bp = intersectScreenRayWithHorizontalPlane(
+                        contourSX[i], contourSY[i], sWidth, sHeight, invVpMatrix, tableY
+                    ) ?: continue
+                    baseWX.add(bp[0])
+                    baseWZ.add(bp[2])
+                }
             }
-            else -> {
-                finalDepth = (span2 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                finalWidth = (span1 * margin + 0.006f).coerceIn(0.04f, 0.45f)
-                headingAngle = atan2(-u2X, -u2Z)
+
+            val fullWX = mutableListOf<Float>()
+            val fullWZ = mutableListOf<Float>()
+            for (i in contourSX.indices) {
+                val fp = intersectScreenRayWithHorizontalPlane(
+                    contourSX[i], contourSY[i], sWidth, sHeight, invVpMatrix, tableY
+                ) ?: continue
+                fullWX.add(fp[0])
+                fullWZ.add(fp[2])
             }
+
+            if (baseWX.size >= 6 && fullWX.size >= 12) {
+                val bCenterX = baseWX.average().toFloat()
+                val bCenterZ = baseWZ.average().toFloat()
+                val camAngle = atan2(camX - bCenterX, camZ - bCenterZ)
+                val camDirX = sin(camAngle); val camDirZ = cos(camAngle)
+                val rightX = camDirZ; val rightZ = -camDirX
+
+                var minR = Float.MAX_VALUE; var maxR = -Float.MAX_VALUE
+                var maxFrontDot = -Float.MAX_VALUE
+                for (i in baseWX.indices) {
+                    val dx = baseWX[i] - bCenterX
+                    val dz = baseWZ[i] - bCenterZ
+                    val pr = dx * rightX + dz * rightZ
+                    val pf = dx * camDirX + dz * camDirZ
+                    if (pr < minR) minR = pr
+                    if (pr > maxR) maxR = pr
+                    if (pf > maxFrontDot) maxFrontDot = pf
+                }
+                val baseWidthM = (maxR - minR).coerceIn(0.035f, 0.55f)
+
+                var minFullF = Float.MAX_VALUE; var maxFullF = -Float.MAX_VALUE
+                for (i in fullWX.indices) {
+                    val pf = (fullWX[i] - bCenterX) * camDirX + (fullWZ[i] - bCenterZ) * camDirZ
+                    if (pf < minFullF) minFullF = pf
+                    if (pf > maxFullF) maxFullF = pf
+                }
+                val flatDepthStretch = maxFullF - minFullF
+
+                // Classic tall-glass signature: full mask stretches backward > 1.5x its true base width
+                if (flatDepthStretch > baseWidthM * 1.50f) {
+                    val midR = (minR + maxR) * 0.5f
+                    val estBaseDepth = baseWidthM
+                    val estCenterX = bCenterX + midR * rightX + (maxFrontDot - estBaseDepth * 0.5f) * camDirX
+                    val estCenterZ = bCenterZ + midR * rightZ + (maxFrontDot - estBaseDepth * 0.5f) * camDirZ
+                    val wOut = (baseWidthM * 1.08f + 0.006f).coerceIn(0.04f, 0.60f)
+                    val dOut = (estBaseDepth * 1.08f + 0.006f).coerceIn(0.04f, 0.60f)
+                    boxResult = floatArrayOf(estCenterX, estCenterZ, wOut, dOut, camAngle, estBaseDepth * 0.5f)
+                    solverMode = "GLASS-BASE"
+                }
+            }
+        }
+
+        // Branch C: Crisp Low-Profile Tabletop Objects (earbuds case, glasses case, flat boxes)
+        if (boxResult == null) {
+            val estMidY = tableY + (if (depthHeightM > 0.015f) depthHeightM else 0.04f) * 0.5f
+            val wxList = mutableListOf<Float>()
+            val wzList = mutableListOf<Float>()
+            for (i in contourSX.indices) {
+                val pt3d = intersectScreenRayWithHorizontalPlane(
+                    contourSX[i], contourSY[i], sWidth, sHeight, invVpMatrix, estMidY
+                ) ?: continue
+                wxList.add(pt3d[0])
+                wzList.add(pt3d[2])
+            }
+            boxResult = solveRotatedXZBox(wxList, wzList, camX, camZ, margin = 1.06f)
+            solverMode = "XZ-CONTOUR"
+        }
+
+        val box = boxResult ?: return null
+        val centerWX = box[0]
+        val centerWZ = box[1]
+        val finalWidth = box[2]
+        val finalDepth = box[3]
+        val headingAngle = box[4]
+        val halfExtentAlongCam = box[5]
+
+        // =====================================================================
+        // STEP 3: DUAL HEIGHT FUSION (MASKED 3D DEPTH + BACK-PLANE SILHOUETTE RAY)
+        // =====================================================================
+        val silHeightM = computeBackPlaneSilhouetteHeight(
+            topSX = topSX, topSY = topSY,
+            sWidth = sWidth, sHeight = sHeight,
+            invVpMatrix = invVpMatrix,
+            tableY = tableY,
+            centerWX = centerWX, centerWZ = centerWZ,
+            camX = camX, camZ = camZ,
+            halfExtentAlongCam = halfExtentAlongCam
+        )
+
+        val finalHeight = when {
+            depthHeightM > 0.015f && silHeightM > 0.015f -> {
+                // Catches clear glass caps/necks above opaque liquid while preventing flat-box overestimation
+                max(depthHeightM, silHeightM).coerceIn(0.025f, 0.85f)
+            }
+            depthHeightM > 0.015f -> depthHeightM.coerceIn(0.025f, 0.85f)
+            silHeightM > 0.015f -> silHeightM.coerceIn(0.025f, 0.85f)
+            else -> (min(finalWidth, finalDepth) * 0.45f).coerceIn(0.03f, 0.20f)
         }
 
         return MagicTouch3DFit(
-            worldX = centerWorldX,
-            worldZ = centerWorldZ,
+            worldX = centerWX,
+            worldZ = centerWZ,
             widthM = finalWidth,
             depthM = finalDepth,
-            headingRad = headingAngle
+            heightM = finalHeight,
+            headingRad = headingAngle,
+            solverMode = solverMode
         )
     }
 
@@ -1627,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
         val ray = unprojectScreenRay(screenX, screenY, screenWidth, screenHeight, invVpMatrix) ?: return null
         if (abs(ray[4]) < 1e-4f) return null
         val t = (planeY - ray[1]) / ray[4]
-        if (t <= 0.05f || t > 3.5f) return null
+        if (t <= 0.05f || t > 5.0f) return null
         return floatArrayOf(ray[0] + t * ray[3], planeY, ray[2] + t * ray[5])
     }
 
@@ -1676,16 +1959,36 @@ class MainActivity : AppCompatActivity() {
                         liveWorldY = tableY
                     }
 
+                    // Check pan-away at the pinned object's MID-HEIGHT plane so tall bottles never falsely unpin
                     if (hasLiveCling) {
-                        val panDist = sqrt((aimX - liveWorldX).pow(2) + (aimZ - liveWorldZ).pow(2))
-                        val releaseRadius = max(max(liveWidth, liveDepth) * 0.85f, 0.11f)
+                        val invVp = FloatArray(16)
+                        val midAim = if (Matrix.invertM(invVp, 0, frameVpMatrix, 0)) {
+                            intersectScreenRayWithHorizontalPlane(
+                                sceneView.width * 0.5f, sceneView.height * 0.5f,
+                                sceneView.width.toFloat(), sceneView.height.toFloat(),
+                                invVp, tableY + liveHeight * 0.5f
+                            )
+                        } else {
+                            null
+                        }
+                        val checkX = midAim?.get(0) ?: aimX
+                        val checkZ = midAim?.get(2) ?: aimZ
+                        val panDist = sqrt((checkX - liveWorldX).pow(2) + (checkZ - liveWorldZ).pow(2))
+                        val releaseRadius = max(max(liveWidth, liveDepth) * 0.85f, max(liveHeight * 0.65f, 0.12f))
                         if (panDist > releaseRadius) {
                             releasePreLockPin()
                         }
                     }
                 } else if (!isAutoSnapRunning) {
+                    // Scale dwell tolerance smoothly with camera distance so stepping back for cakes still triggers cleanly
+                    val camDistToAim = sqrt(
+                        (liveCamX - aimX).pow(2) + (liveCamY - tableY).pow(2) + (liveCamZ - aimZ).pow(2)
+                    )
+                    val dwellMoveThresh = (camDistToAim * 0.045f).coerceIn(0.022f, 0.065f)
+                    val skipRadius = (camDistToAim * 0.08f).coerceIn(0.045f, 0.12f)
+
                     val skipFailedSpot = hasFailedSpot &&
-                        sqrt((aimX - failedSpotX).pow(2) + (aimZ - failedSpotZ).pow(2)) < 0.045f &&
+                        sqrt((aimX - failedSpotX).pow(2) + (aimZ - failedSpotZ).pow(2)) < skipRadius &&
                         (now - failedSpotTimeMs) < 1500L
 
                     if (skipFailedSpot) {
@@ -1704,7 +2007,7 @@ class MainActivity : AppCompatActivity() {
                         val moveDist = sqrt((aimX - dwellRefX).pow(2) + (aimZ - dwellRefZ).pow(2))
                         val rotDot = liveCamFwdX * dwellFwdX + liveCamFwdY * dwellFwdY + liveCamFwdZ * dwellFwdZ
 
-                        if (moveDist > 0.022f || rotDot < 0.9985f) {
+                        if (moveDist > dwellMoveThresh || rotDot < 0.9985f) {
                             dwellStartMs = now
                             dwellRefX = aimX
                             dwellRefZ = aimZ
@@ -1780,7 +2083,15 @@ class MainActivity : AppCompatActivity() {
         val toFaceVecZ = faceCenterWorld[2] - camPose.tz()
         val distMeters = sqrt(toFaceVecX * toFaceVecX + toFaceVecY * toFaceVecY + toFaceVecZ * toFaceVecZ)
         val distCm = distMeters * 100f
-        val isDistanceOptimal = distCm in 20.0f..38.0f
+
+        // Dynamic optimal capture distance scaled to asset size (gadgets ~25cm, bottles ~42cm, cakes ~80-110cm)
+        val maxSpanM = max(max(prismWidth, prismDepth), prismHeight)
+        val targetDistM = (maxSpanM * 2.3f).coerceIn(0.24f, 1.50f)
+        val minOptDistCm = (targetDistM * 0.72f * 100f).coerceAtLeast(18f)
+        val maxOptDistCm = (targetDistM * 1.38f * 100f).coerceAtLeast(38f)
+        val idealLowCm = (targetDistM * 0.85f * 100f).roundToInt()
+        val idealHighCm = (targetDistM * 1.15f * 100f).roundToInt()
+        val isDistanceOptimal = distCm in minOptDistCm..maxOptDistCm
 
         val camForward = floatArrayOf(-camPose.zAxis[0], -camPose.zAxis[1], -camPose.zAxis[2])
         val actualTiltDeg = Math.toDegrees(asin((-camForward[1]).coerceIn(-1.0f, 1.0f).toDouble())).roundToInt()
@@ -1821,10 +2132,10 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(valDist, "DIST: ${distCm.roundToInt()}cm")
             setTextIfChanged(valAlign, "TILT: ${actualTiltDeg}° [${step.targetTilt}°]")
 
-            if (distCm < 20f) {
-                setTextIfChanged(distIndicator, "⚠️ TOO CLOSE (${distCm.roundToInt()}cm) — STEP BACK", Color.parseColor("#F85149"))
-            } else if (distCm > 38f) {
-                setTextIfChanged(distIndicator, "MOVE CLOSER (${distCm.roundToInt()}cm) — AIM 25-32cm", Color.parseColor("#E3B341"))
+            if (distCm < minOptDistCm) {
+                setTextIfChanged(distIndicator, "⚠️ TOO CLOSE (${distCm.roundToInt()}cm) — STEP BACK TO ${idealLowCm}-${idealHighCm}cm", Color.parseColor("#F85149"))
+            } else if (distCm > maxOptDistCm) {
+                setTextIfChanged(distIndicator, "MOVE CLOSER (${distCm.roundToInt()}cm) — AIM ${idealLowCm}-${idealHighCm}cm", Color.parseColor("#E3B341"))
             } else {
                 setTextIfChanged(distIndicator, "✓ FOCUS DISTANCE: ${distCm.roundToInt()}cm (SHARP)", Color.parseColor("#3FB950"))
             }
@@ -2204,9 +2515,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (hasLiveCling && snapHitPose != null) {
-                    val rx = (liveWidth * 0.62f).coerceIn(0.028f, 0.28f)
-                    val rz = (liveDepth * 0.62f).coerceIn(0.028f, 0.28f)
-                    val ringH = liveHeight.coerceIn(0.028f, 0.24f)
+                    val rx = (liveWidth * 0.62f).coerceIn(0.028f, 0.75f)
+                    val rz = (liveDepth * 0.62f).coerceIn(0.028f, 0.75f)
+                    val ringH = liveHeight.coerceIn(0.028f, 0.85f)
 
                     val basePts = mutableListOf<PointF?>()
                     val midPts = mutableListOf<PointF?>()
@@ -2227,43 +2538,54 @@ class MainActivity : AppCompatActivity() {
                         innerBasePts.add(projectPoint(liveLocalToWorld(lx * 0.86f, 0f, lz * 0.86f), screenW, screenH))
                     }
 
-                    if (basePts.all { it != null } && topPts.all { it != null } && midPts.all { it != null }) {
-                        for (i in 0 until steps) {
-                            val next = (i + 1) % steps
+                    // Per-segment rendering prevents large cakes/tall bottles from blinking out if 1 edge clips
+                    for (i in 0 until steps) {
+                        val next = (i + 1) % steps
+                        val b0 = basePts[i]; val b1 = basePts[next]
+                        val t0 = topPts[i]; val t1 = topPts[next]
+                        if (b0 != null && b1 != null && t0 != null && t1 != null) {
                             scratchPath.reset()
-                            scratchPath.moveTo(basePts[i]!!.x, basePts[i]!!.y)
-                            scratchPath.lineTo(basePts[next]!!.x, basePts[next]!!.y)
-                            scratchPath.lineTo(topPts[next]!!.x, topPts[next]!!.y)
-                            scratchPath.lineTo(topPts[i]!!.x, topPts[i]!!.y)
+                            scratchPath.moveTo(b0.x, b0.y)
+                            scratchPath.lineTo(b1.x, b1.y)
+                            scratchPath.lineTo(t1.x, t1.y)
+                            scratchPath.lineTo(t0.x, t0.y)
                             scratchPath.close()
                             canvas.drawPath(scratchPath, webXrWallBandPaint)
                         }
+                    }
 
-                        for (i in 0 until steps step 2) {
+                    webXrRingPaint.color = Color.parseColor("#3FB950")
+                    for (i in 0 until steps step 2) {
+                        val b0 = basePts[i]; val t0 = topPts[i]
+                        if (b0 != null && t0 != null) {
                             canvas.drawLine(
-                                basePts[i]!!.x, basePts[i]!!.y,
-                                topPts[i]!!.x, topPts[i]!!.y,
+                                b0.x, b0.y, t0.x, t0.y,
                                 if (i % 9 == 0) webXrRingPaint else webXrRibPaint
                             )
                         }
+                    }
 
-                        for (i in 0 until steps step 2) {
-                            val next = (i + 1) % steps
-                            canvas.drawLine(midPts[i]!!.x, midPts[i]!!.y, midPts[next]!!.x, midPts[next]!!.y, webXrInnerRingPaint)
+                    for (i in 0 until steps step 2) {
+                        val next = (i + 1) % steps
+                        val m0 = midPts[i]; val m1 = midPts[next]
+                        if (m0 != null && m1 != null) {
+                            canvas.drawLine(m0.x, m0.y, m1.x, m1.y, webXrInnerRingPaint)
                         }
+                    }
 
-                        webXrRingPaint.color = Color.parseColor("#3FB950")
-                        for (i in 0 until steps) {
-                            val next = (i + 1) % steps
-                            canvas.drawLine(basePts[i]!!.x, basePts[i]!!.y, basePts[next]!!.x, basePts[next]!!.y, webXrRingPaint)
-                            if (innerBasePts[i] != null && innerBasePts[next] != null && i % 2 == 0) {
-                                canvas.drawLine(innerBasePts[i]!!.x, innerBasePts[i]!!.y, innerBasePts[next]!!.x, innerBasePts[next]!!.y, webXrInnerRingPaint)
-                            }
+                    for (i in 0 until steps) {
+                        val next = (i + 1) % steps
+                        val b0 = basePts[i]; val b1 = basePts[next]
+                        if (b0 != null && b1 != null) {
+                            canvas.drawLine(b0.x, b0.y, b1.x, b1.y, webXrRingPaint)
                         }
-
-                        for (i in 0 until steps) {
-                            val next = (i + 1) % steps
-                            canvas.drawLine(topPts[i]!!.x, topPts[i]!!.y, topPts[next]!!.x, topPts[next]!!.y, webXrTopRingPaint)
+                        val ib0 = innerBasePts[i]; val ib1 = innerBasePts[next]
+                        if (ib0 != null && ib1 != null && i % 2 == 0) {
+                            canvas.drawLine(ib0.x, ib0.y, ib1.x, ib1.y, webXrInnerRingPaint)
+                        }
+                        val t0 = topPts[i]; val t1 = topPts[next]
+                        if (t0 != null && t1 != null) {
+                            canvas.drawLine(t0.x, t0.y, t1.x, t1.y, webXrTopRingPaint)
                         }
                     }
                     return
@@ -2287,15 +2609,13 @@ class MainActivity : AppCompatActivity() {
                         tPts.add(projectPoint(wx, hp.ty() + ringH, wz, screenW, screenH))
                     }
 
-                    if (bPts.all { it != null } && tPts.all { it != null }) {
-                        for (i in bPts.indices) {
-                            val next = (i + 1) % bPts.size
-                            canvas.drawLine(bPts[i]!!.x, bPts[i]!!.y, bPts[next]!!.x, bPts[next]!!.y, webXrRingPaint)
-                            canvas.drawLine(tPts[i]!!.x, tPts[i]!!.y, tPts[next]!!.x, tPts[next]!!.y, webXrInnerRingPaint)
-                            if (i % 4 == 0) {
-                                canvas.drawLine(bPts[i]!!.x, bPts[i]!!.y, tPts[i]!!.x, tPts[i]!!.y, webXrInnerRingPaint)
-                            }
-                        }
+                    for (i in bPts.indices) {
+                        val next = (i + 1) % bPts.size
+                        val b0 = bPts[i]; val b1 = bPts[next]
+                        val t0 = tPts[i]; val t1 = tPts[next]
+                        if (b0 != null && b1 != null) canvas.drawLine(b0.x, b0.y, b1.x, b1.y, webXrRingPaint)
+                        if (t0 != null && t1 != null) canvas.drawLine(t0.x, t0.y, t1.x, t1.y, webXrInnerRingPaint)
+                        if (i % 4 == 0 && b0 != null && t0 != null) canvas.drawLine(b0.x, b0.y, t0.x, t0.y, webXrInnerRingPaint)
                     }
                 }
                 return
@@ -2309,11 +2629,14 @@ class MainActivity : AppCompatActivity() {
 
             val hW = prismWidth / 2f
             val hD = prismDepth / 2f
-            val r = min(hW, hD) * 0.36f
+            val minHalf = min(hW, hD)
+            val r = minHalf * 0.36f
             val hMid = prismHeight * 0.50f
             val tan30 = tan(Math.toRadians(30.0)).toFloat()
-            val dChamfer = min((prismHeight - hMid) * tan30, r * 0.82f)
-            val rTop = max(r - dChamfer * 0.45f, 0.02f)
+            // Clamped chamfer keeps both tall narrow bottles and wide cakes geometrically valid
+            val dChamfer = min((prismHeight - hMid) * tan30, min(r * 0.82f, minHalf * 0.30f))
+            val maxTopHalf = min(hW - dChamfer, hD - dChamfer).coerceAtLeast(0.008f)
+            val rTop = (r - dChamfer * 0.45f).coerceIn(0.004f, maxTopHalf * 0.85f)
 
             val baseLoop = generateFilletedSquircleLoop(hW, hD, r)
             val midLoop = generateFilletedSquircleLoop(hW, hD, r)
@@ -2377,8 +2700,8 @@ class MainActivity : AppCompatActivity() {
 
         private fun generateFilletedSquircleLoop(hW: Float, hD: Float, r: Float): List<FloatArray> {
             val loop = mutableListOf<FloatArray>()
-            val xS = hW - r
-            val zS = hD - r
+            val xS = (hW - r).coerceAtLeast(0.001f)
+            val zS = (hD - r).coerceAtLeast(0.001f)
 
             for (quad in 0 until 4) {
                 when (quad) {
@@ -2481,25 +2804,26 @@ class MainActivity : AppCompatActivity() {
             w: Float, h: Float, color: Int, fill: Boolean
         ) {
             val pts = top.map { projectPoint(localToWorld(it[0], y, it[2], anchorPose), w, h) }
-            if (pts.all { it != null }) {
-                val isTopCaptured = capturedThumbnails.containsKey(8)
-                val isTopActiveStep = currentStepIdx == 8
-                val isActive = isTopCaptured || isTopActiveStep
+            val isTopCaptured = capturedThumbnails.containsKey(8)
+            val isTopActiveStep = currentStepIdx == 8
+            val isActive = isTopCaptured || isTopActiveStep
 
-                if (fill) {
-                    perforatedMeshPaint.shader = getMeshShaderForColor(color)
-                    scratchPath.reset()
-                    scratchPath.moveTo(pts[0]!!.x, pts[0]!!.y)
-                    for (i in 1 until pts.size) scratchPath.lineTo(pts[i]!!.x, pts[i]!!.y)
-                    scratchPath.close()
-                    canvas.drawPath(scratchPath, perforatedMeshPaint)
-                }
+            if (fill && pts.all { it != null }) {
+                perforatedMeshPaint.shader = getMeshShaderForColor(color)
+                scratchPath.reset()
+                scratchPath.moveTo(pts[0]!!.x, pts[0]!!.y)
+                for (i in 1 until pts.size) scratchPath.lineTo(pts[i]!!.x, pts[i]!!.y)
+                scratchPath.close()
+                canvas.drawPath(scratchPath, perforatedMeshPaint)
+            }
 
-                wirePaint.color = color
-                wirePaint.strokeWidth = if (isActive) 3.5f else 2.5f
-                for (i in pts.indices) {
-                    val next = (i + 1) % pts.size
-                    canvas.drawLine(pts[i]!!.x, pts[i]!!.y, pts[next]!!.x, pts[next]!!.y, wirePaint)
+            wirePaint.color = color
+            wirePaint.strokeWidth = if (isActive) 3.5f else 2.5f
+            for (i in pts.indices) {
+                val next = (i + 1) % pts.size
+                val p0 = pts[i]; val p1 = pts[next]
+                if (p0 != null && p1 != null) {
+                    canvas.drawLine(p0.x, p0.y, p1.x, p1.y, wirePaint)
                 }
             }
         }
@@ -2522,7 +2846,7 @@ class MainActivity : AppCompatActivity() {
             val vy = nz * ux - nx * uz
             val vz = nx * uy - ny * ux
 
-            val radius = min(prismWidth, prismDepth) * 0.20f
+            val radius = min(prismWidth, prismDepth).coerceIn(0.06f, 0.40f) * 0.20f
 
             val ringPts = mutableListOf<PointF?>()
             for (i in 0 until 16) {
