@@ -1,6 +1,7 @@
 package com.example.assetcapturerig
 
 import android.content.Context
+import android.content.res.AssetFileDescriptor
 import android.graphics.*
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -27,9 +28,18 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
@@ -74,9 +84,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (60 FPS Center Pointer + Floating Orbital Waypoints)\n")
+    private val debugLog = StringBuilder("App Initialized (60 FPS Orbital Pointers + MagicTouch Canonical Front)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // =========================================================
+    // ONE-SHOT MAGICTOUCH ENGINE (CANONICAL FRONT ORIENTATION ONLY)
+    // =========================================================
+    private val mlExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile private var magicTouchInterpreter: Interpreter? = null
+    private val magicTouchAssetName = "magic_touch.tflite"
+
+    private var mtInH = 512
+    private var mtInW = 512
+    private var mtInC = 4
+    private var mtInType = DataType.FLOAT32
+    private var mtOutShape = intArrayOf(1, 512, 512, 1)
+    private var mtOutType = DataType.FLOAT32
+    private var mtInputBuf: ByteBuffer? = null
+    private var mtOutputBuf: ByteBuffer? = null
+    private var mtPixelBuf: IntArray? = null
+    private var mtFloatInput: FloatArray? = null
+    private var mtFloatOutput: FloatArray? = null
+    private var mtLetterboxBmp: Bitmap? = null
+    private var mtLetterboxCanvas: Canvas? = null
 
     private var currentStepIdx = 0
     private var isPointerPlaced = false
@@ -118,6 +149,18 @@ class MainActivity : AppCompatActivity() {
         val hint: String,
         val targetTilt: Int,
         val targetOrbit: Int
+    )
+
+    private data class LetterboxSpec(
+        val drawW: Int,
+        val drawH: Int,
+        val padX: Int,
+        val padY: Int
+    )
+
+    private data class OrientationResult(
+        val headingRad: Float,
+        val isCircular: Boolean
     )
 
     private val sequence = listOf(
@@ -183,12 +226,14 @@ class MainActivity : AppCompatActivity() {
             toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
         } catch (e: Exception) {}
 
+        initMagicTouchModel()
+
         overlayView = OrbitalPointerOverlayView(this)
         rootLayout.addView(overlayView, 1)
 
         buildThumbnailStrip()
 
-        // Pure 60 FPS ARCore SLAM + horizontal plane tracking (no heavy ML or depth overhead)
+        // Pure 60 FPS ARCore SLAM + horizontal plane tracking (no continuous ML or depth overhead)
         sceneView.sessionConfiguration = { _, config ->
             config.focusMode = Config.FocusMode.AUTO
             config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
@@ -267,6 +312,13 @@ class MainActivity : AppCompatActivity() {
         try {
             centerAnchor?.detach()
             centerAnchor = null
+            mlExecutor.execute {
+                try { magicTouchInterpreter?.close() } catch (_: Exception) {}
+                magicTouchInterpreter = null
+                try { mtLetterboxBmp?.recycle() } catch (_: Exception) {}
+                mtLetterboxBmp = null
+            }
+            mlExecutor.shutdown()
         } catch (e: Exception) {}
     }
 
@@ -304,11 +356,70 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("Orbital Pointer Capture Diagnostics")
+                .setTitle("Orbital Pointer + MagicTouch Front Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
                 .show()
+        }
+    }
+
+    private fun computeLetterboxSpec(sW: Int, sH: Int): LetterboxSpec {
+        val scale = min(mtInW.toFloat() / sW.toFloat(), mtInH.toFloat() / sH.toFloat())
+        val drawW = (sW * scale).roundToInt().coerceIn(32, mtInW)
+        val drawH = (sH * scale).roundToInt().coerceIn(32, mtInH)
+        val padX = (mtInW - drawW) / 2
+        val padY = (mtInH - drawH) / 2
+        return LetterboxSpec(drawW, drawH, padX, padY)
+    }
+
+    private fun initMagicTouchModel() {
+        mlExecutor.execute {
+            try {
+                logDebug("Loading $magicTouchAssetName on CPU-XNNPACK (Orientation Only)...")
+                val fd: AssetFileDescriptor = assets.openFd(magicTouchAssetName)
+                val inputStream = FileInputStream(fd.fileDescriptor)
+                val fileChannel = inputStream.channel
+                val modelBuffer = fileChannel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+
+                val options = Interpreter.Options().apply {
+                    setNumThreads(4)
+                    setUseXNNPACK(true)
+                }
+                val interp = Interpreter(modelBuffer, options)
+
+                val inTensor = interp.getInputTensor(0)
+                val inShape = inTensor.shape()
+                mtInH = if (inShape.size >= 3) inShape[1] else 512
+                mtInW = if (inShape.size >= 3) inShape[2] else 512
+                mtInC = if (inShape.size >= 4) inShape[3] else 4
+                mtInType = inTensor.dataType()
+
+                val outTensor = interp.getOutputTensor(0)
+                mtOutShape = outTensor.shape()
+                mtOutType = outTensor.dataType()
+
+                mtInputBuf = ByteBuffer.allocateDirect(inTensor.numBytes()).order(ByteOrder.nativeOrder())
+                mtOutputBuf = ByteBuffer.allocateDirect(outTensor.numBytes()).order(ByteOrder.nativeOrder())
+                mtPixelBuf = IntArray(mtInW * mtInH)
+
+                if (mtInType == DataType.FLOAT32) {
+                    mtFloatInput = FloatArray(mtInW * mtInH * mtInC)
+                }
+                if (mtOutType == DataType.FLOAT32) {
+                    var outElems = 1
+                    for (d in mtOutShape) outElems *= d
+                    mtFloatOutput = FloatArray(outElems)
+                }
+
+                mtLetterboxBmp = Bitmap.createBitmap(mtInW, mtInH, Bitmap.Config.ARGB_8888)
+                mtLetterboxCanvas = Canvas(mtLetterboxBmp!!)
+
+                magicTouchInterpreter = interp
+                logDebug("✓ MagicTouch Ready [CPU-XNNPACK]! In:${inShape.contentToString()} Out:${mtOutShape.contentToString()}")
+            } catch (e: Exception) {
+                logDebug("❌ MagicTouch Load Failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 
@@ -571,8 +682,24 @@ class MainActivity : AppCompatActivity() {
         return Pose(floatArrayOf(stableAnchorX, stableAnchorY, stableAnchorZ), floatArrayOf(0f, 0f, 0f, 1f))
     }
 
+    private fun projectWorldToScreen(
+        wx: Float, wy: Float, wz: Float,
+        vpMat: FloatArray,
+        screenW: Float, screenH: Float
+    ): PointF? {
+        val clip = FloatArray(4)
+        Matrix.multiplyMV(clip, 0, vpMat, 0, floatArrayOf(wx, wy, wz, 1.0f), 0)
+        val w = clip[3]
+        if (w <= 0.01f) return null
+        val ndcX = clip[0] / w
+        val ndcY = clip[1] / w
+        val sx = (ndcX * 0.5f + 0.5f) * screenW
+        val sy = (-ndcY * 0.5f + 0.5f) * screenH
+        return PointF(sx, sy)
+    }
+
     // =========================================================================
-    // PHASE 1 -> PHASE 2: DROP CENTER POINTER & SPAWN FLOATING WAYPOINT DOME
+    // PHASE 1 -> PHASE 2: DROP POINTER + ONE-SHOT MAGICTOUCH FRONT ALIGNMENT
     // =========================================================================
     private fun placeCenterPointer() {
         val frame = lastFrame ?: return
@@ -599,8 +726,9 @@ class MainActivity : AppCompatActivity() {
         val dy = camPose.ty() - (tableY + targetCenterY)
         val dz = camPose.tz() - anchor.pose.tz()
 
-        // Lock Front (+Z) straight toward your current camera angle and seed orbitRadius from your standing distance
-        initialAzimuth = atan2(dx, dz)
+        // Immediately seed Front (+Z) toward camera & orbitRadius from standing distance
+        val initialCamAzimuth = atan2(dx, dz)
+        initialAzimuth = initialCamAzimuth
         val initialDist = sqrt(dx * dx + dy * dy + dz * dz)
         orbitRadius = initialDist.coerceIn(0.24f, 1.30f)
 
@@ -610,11 +738,34 @@ class MainActivity : AppCompatActivity() {
         val vMat = FloatArray(16)
         val pMat = FloatArray(16)
         val vpMat = FloatArray(16)
+        val invVpMat = FloatArray(16)
         frame.camera.getViewMatrix(vMat, 0)
         frame.camera.getProjectionMatrix(pMat, 0, 0.05f, 50.0f)
         Matrix.multiplyMM(vpMat, 0, pMat, 0, vMat, 0)
+        val hasInvVp = Matrix.invertM(invVpMat, 0, vpMat, 0)
 
         overlayView.updateLockedSnapshot(vpMat, anchor.pose, camPose, 0f)
+
+        // Fire one-shot MagicTouch pass strictly to snap initialAzimuth to the asset's canonical front
+        if (hasInvVp && magicTouchInterpreter != null) {
+            val sW = sceneView.width.toFloat()
+            val sH = sceneView.height.toFloat()
+            val orbScreen = projectWorldToScreen(
+                anchor.pose.tx(),
+                tableY + targetCenterY * 0.55f,
+                anchor.pose.tz(),
+                vpMat, sW, sH
+            )
+            runMagicTouchCanonicalFrontAlign(
+                invVpMatrix = invVpMat,
+                tableY = tableY,
+                camX = camPose.tx(),
+                camZ = camPose.tz(),
+                fallbackAzimuth = initialCamAzimuth,
+                secondaryPromptX = (orbScreen?.x ?: (sW * 0.5f)).coerceIn(sW * 0.12f, sW * 0.88f),
+                secondaryPromptY = (orbScreen?.y ?: (sH * 0.45f)).coerceIn(sH * 0.12f, sH * 0.88f)
+            )
+        }
 
         actionButton.visibility = View.GONE
         scaleBar.visibility = View.VISIBLE
@@ -627,15 +778,433 @@ class MainActivity : AppCompatActivity() {
         requestOverlayRedraw()
 
         logDebug("✓ Pointer Dropped | Orbit: ${(orbitRadius * 100).roundToInt()}cm | Center H: ${(targetCenterY * 100).roundToInt()}cm")
-        Toast.makeText(
-            this,
-            "Pointer locked (${(orbitRadius * 100).roundToInt()}cm orbit). Use +/- or tap H to adjust.",
-            Toast.LENGTH_SHORT
-        ).show()
 
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 140)
         } catch (e: Exception) {}
+    }
+
+    private fun runMagicTouchCanonicalFrontAlign(
+        invVpMatrix: FloatArray,
+        tableY: Float,
+        camX: Float,
+        camZ: Float,
+        fallbackAzimuth: Float,
+        secondaryPromptX: Float,
+        secondaryPromptY: Float
+    ) {
+        val sW = sceneView.width
+        val sH = sceneView.height
+        if (sW <= 0 || sH <= 0) return
+
+        val lbSpec = computeLetterboxSpec(sW, sH)
+        val bitmap = Bitmap.createBitmap(lbSpec.drawW, lbSpec.drawH, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(
+            sceneView as SurfaceView,
+            bitmap,
+            PixelCopy.OnPixelCopyFinishedListener { copyResult ->
+                if (copyResult == PixelCopy.SUCCESS) {
+                    mlExecutor.execute {
+                        try {
+                            val interp = magicTouchInterpreter ?: return@execute
+                            val t0 = System.currentTimeMillis()
+
+                            // Pass 1: Prompt at screen center (where the user aimed the pointer)
+                            var result = solveCanonicalFrontOnWorker(
+                                interp = interp,
+                                viewportBmp = bitmap,
+                                lbSpec = lbSpec,
+                                promptScreenX = sW * 0.5f,
+                                promptScreenY = sH * 0.5f,
+                                sWidth = sW.toFloat(),
+                                sHeight = sH.toFloat(),
+                                invVpMatrix = invVpMatrix,
+                                tableY = tableY,
+                                camX = camX,
+                                camZ = camZ
+                            )
+
+                            // Pass 2: If base aim slightly touched table foreground, retry higher on the asset body
+                            if (result == null && (abs(secondaryPromptX - sW * 0.5f) > 10f || abs(secondaryPromptY - sH * 0.5f) > 10f)) {
+                                result = solveCanonicalFrontOnWorker(
+                                    interp = interp,
+                                    viewportBmp = bitmap,
+                                    lbSpec = lbSpec,
+                                    promptScreenX = secondaryPromptX,
+                                    promptScreenY = secondaryPromptY,
+                                    sWidth = sW.toFloat(),
+                                    sHeight = sH.toFloat(),
+                                    invVpMatrix = invVpMatrix,
+                                    tableY = tableY,
+                                    camX = camX,
+                                    camZ = camZ
+                                )
+                            }
+
+                            val elapsed = System.currentTimeMillis() - t0
+                            val solved = result
+                            runOnUiThread {
+                                // Only apply if pointer is still active and user hasn't already snapped a plate
+                                if (!isPointerPlaced || capturedThumbnails.isNotEmpty()) return@runOnUiThread
+
+                                if (solved != null && !solved.isCircular) {
+                                    initialAzimuth = solved.headingRad
+                                    alignStartTime = null
+                                    requestOverlayRedraw()
+
+                                    // Compute shortest signed angle delta for user feedback
+                                    var deltaRad = solved.headingRad - fallbackAzimuth
+                                    while (deltaRad > Math.PI) deltaRad -= (2.0 * Math.PI).toFloat()
+                                    while (deltaRad < -Math.PI) deltaRad += (2.0 * Math.PI).toFloat()
+                                    val deltaDeg = Math.toDegrees(deltaRad.toDouble()).roundToInt()
+                                    val signStr = if (deltaDeg >= 0) "+$deltaDeg°" else "$deltaDeg°"
+
+                                    logDebug("✓ MagicTouch Canonical Front Aligned (${elapsed}ms): $signStr")
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "✓ Canonical Front Aligned ($signStr)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else if (solved != null && solved.isCircular) {
+                                    logDebug("ℹ️ Circular footprint (${elapsed}ms) — kept camera front")
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "✓ Round Asset — Kept Camera Front",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    logDebug("ℹ️ MagicTouch front skipped (${elapsed}ms) — kept camera front")
+                                }
+                            }
+                        } catch (e: Exception) {
+                            logDebug("⚠️ MagicTouch Orientation Err: ${e.javaClass.simpleName}: ${e.message}")
+                        } finally {
+                            try { bitmap.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                } else {
+                    try { bitmap.recycle() } catch (_: Exception) {}
+                }
+            },
+            mainHandler
+        )
+    }
+
+    /**
+     * Segments the asset with magic_touch.tflite, unprojects its outer contour onto the
+     * horizontal table plane (XZ), and runs a 1° Rotating-Calipers sweep to identify the
+     * asset's true orthogonal face normal closest to the camera (ignoring circular objects).
+     */
+    private fun solveCanonicalFrontOnWorker(
+        interp: Interpreter,
+        viewportBmp: Bitmap,
+        lbSpec: LetterboxSpec,
+        promptScreenX: Float,
+        promptScreenY: Float,
+        sWidth: Float,
+        sHeight: Float,
+        invVpMatrix: FloatArray,
+        tableY: Float,
+        camX: Float,
+        camZ: Float
+    ): OrientationResult? {
+        val lbBmp = mtLetterboxBmp ?: Bitmap.createBitmap(mtInW, mtInH, Bitmap.Config.ARGB_8888).also {
+            mtLetterboxBmp = it
+            mtLetterboxCanvas = Canvas(it)
+        }
+        val lbCanvas = mtLetterboxCanvas ?: Canvas(lbBmp).also { mtLetterboxCanvas = it }
+
+        lbCanvas.drawColor(Color.BLACK)
+        lbCanvas.drawBitmap(viewportBmp, lbSpec.padX.toFloat(), lbSpec.padY.toFloat(), null)
+
+        val pixCount = mtInW * mtInH
+        val pixels = mtPixelBuf ?: IntArray(pixCount).also { mtPixelBuf = it }
+        lbBmp.getPixels(pixels, 0, mtInW, 0, 0, mtInW, mtInH)
+
+        val inputBuf = mtInputBuf ?: return null
+        val outputBuf = mtOutputBuf ?: return null
+        inputBuf.clear()
+
+        val keyPxX = lbSpec.padX + (promptScreenX / sWidth) * lbSpec.drawW
+        val keyPxY = lbSpec.padY + (promptScreenY / sHeight) * lbSpec.drawH
+        val normKeyX = (keyPxX / mtInW).coerceIn(0.05f, 0.95f)
+        val normKeyY = (keyPxY / mtInH).coerceIn(0.05f, 0.95f)
+
+        val invTwoSigmaSq = 1.0f / (2.0f * 10.5f * 10.5f)
+        val inv255 = 1.0f / 255.0f
+
+        if (mtInType == DataType.FLOAT32) {
+            val fIn = mtFloatInput ?: FloatArray(pixCount * mtInC).also { mtFloatInput = it }
+            var outIdx = 0
+            var pIdx = 0
+            for (y in 0 until mtInH) {
+                val dy = y - keyPxY
+                val dySq = dy * dy
+                for (x in 0 until mtInW) {
+                    val px = pixels[pIdx++]
+                    fIn[outIdx++] = ((px shr 16) and 0xFF) * inv255
+                    fIn[outIdx++] = ((px shr 8) and 0xFF) * inv255
+                    fIn[outIdx++] = (px and 0xFF) * inv255
+                    if (mtInC >= 4) {
+                        val dx = x - keyPxX
+                        fIn[outIdx++] = exp(-(dx * dx + dySq) * invTwoSigmaSq)
+                    }
+                }
+            }
+            inputBuf.asFloatBuffer().put(fIn)
+        } else {
+            var pIdx = 0
+            for (y in 0 until mtInH) {
+                val dy = y - keyPxY
+                val dySq = dy * dy
+                for (x in 0 until mtInW) {
+                    val px = pixels[pIdx++]
+                    inputBuf.put(((px shr 16) and 0xFF).toByte())
+                    inputBuf.put(((px shr 8) and 0xFF).toByte())
+                    inputBuf.put((px and 0xFF).toByte())
+                    if (mtInC >= 4) {
+                        val dx = x - keyPxX
+                        val g = exp(-(dx * dx + dySq) * invTwoSigmaSq)
+                        inputBuf.put((g * 255f).toInt().coerceIn(0, 255).toByte())
+                    }
+                }
+            }
+        }
+        inputBuf.rewind()
+        outputBuf.clear()
+
+        interp.run(inputBuf, outputBuf)
+        outputBuf.rewind()
+
+        val mH: Int; val mW: Int; val mC: Int
+        when (mtOutShape.size) {
+            4 -> if (mtOutShape[3] <= 4) { mH = mtOutShape[1]; mW = mtOutShape[2]; mC = mtOutShape[3] } else { mC = mtOutShape[1]; mH = mtOutShape[2]; mW = mtOutShape[3] }
+            3 -> { mH = mtOutShape[1]; mW = mtOutShape[2]; mC = 1 }
+            else -> return null
+        }
+
+        val floatOut = if (mtOutType == DataType.FLOAT32) {
+            val arr = mtFloatOutput ?: FloatArray(mW * mH * mC).also { mtFloatOutput = it }
+            outputBuf.asFloatBuffer().get(arr)
+            arr
+        } else {
+            null
+        }
+
+        fun scoreAt(mx: Int, my: Int): Float {
+            val i = my * mW + mx
+            return if (floatOut != null) {
+                if (mC == 1) floatOut[i] else (floatOut[i * mC + (mC - 1)] - floatOut[i * mC])
+            } else {
+                (outputBuf.get(i * mC + (mC - 1)).toInt() and 0xFF) * inv255
+            }
+        }
+
+        val mMinX = ((lbSpec.padX.toFloat() / mtInW) * mW).roundToInt().coerceIn(0, mW - 8)
+        val mMaxX = (((lbSpec.padX + lbSpec.drawW).toFloat() / mtInW) * mW).roundToInt().coerceIn(mMinX + 8, mW)
+        val mMinY = ((lbSpec.padY.toFloat() / mtInH) * mH).roundToInt().coerceIn(0, mH - 8)
+        val mMaxY = (((lbSpec.padY + lbSpec.drawH).toFloat() / mtInH) * mH).roundToInt().coerceIn(mMinY + 8, mH)
+        val mActW = (mMaxX - mMinX).coerceAtLeast(8)
+        val mActH = (mMaxY - mMinY).coerceAtLeast(8)
+
+        val seedX = (normKeyX * mW).toInt().coerceIn(mMinX + 4, mMaxX - 5)
+        val seedY = (normKeyY * mH).toInt().coerceIn(mMinY + 4, mMaxY - 5)
+        var seedSum = 0f; var seedCnt = 0
+        for (dy in -3..3) {
+            for (dx in -3..3) {
+                seedSum += scoreAt(seedX + dx, seedY + dy)
+                seedCnt++
+            }
+        }
+        val seedMean = seedSum / seedCnt
+
+        var borderSum = 0f; var borderCnt = 0
+        val bTopY = (mMinY + 2).coerceIn(0, mH - 1)
+        val bBotY = (mMaxY - 3).coerceIn(0, mH - 1)
+        val bLeftX = (mMinX + 2).coerceIn(0, mW - 1)
+        val bRightX = (mMaxX - 3).coerceIn(0, mW - 1)
+
+        for (x in bLeftX..bRightX step 4) {
+            borderSum += scoreAt(x, bTopY) + scoreAt(x, bBotY)
+            borderCnt += 2
+        }
+        for (y in bTopY..bBotY step 4) {
+            borderSum += scoreAt(bLeftX, y) + scoreAt(bRightX, y)
+            borderCnt += 2
+        }
+        val borderMean = borderSum / borderCnt.coerceAtLeast(1)
+
+        if (abs(seedMean - borderMean) < 0.04f) return null
+
+        val thresh = borderMean + (seedMean - borderMean) * 0.48f
+        val seedIsHigher = seedMean > borderMean
+
+        val gSize = 128
+        val gridMask = BooleanArray(gSize * gSize)
+        for (gy in 1 until gSize - 1) {
+            val my = (mMinY + (gy * mActH) / gSize).coerceIn(mMinY, mMaxY - 1)
+            for (gx in 1 until gSize - 1) {
+                val mx = (mMinX + (gx * mActW) / gSize).coerceIn(mMinX, mMaxX - 1)
+                val s = scoreAt(mx, my)
+                gridMask[gy * gSize + gx] = if (seedIsHigher) (s >= thresh) else (s <= thresh)
+            }
+        }
+
+        val seedGX = ((promptScreenX / sWidth) * gSize).toInt().coerceIn(4, gSize - 5)
+        val seedGY = ((promptScreenY / sHeight) * gSize).toInt().coerceIn(4, gSize - 5)
+        var startIdx = -1
+        var bestDist = Int.MAX_VALUE
+        for (gy in (seedGY - 8)..(seedGY + 8)) {
+            for (gx in (seedGX - 8)..(seedGX + 8)) {
+                if (gx in 1 until (gSize - 1) && gy in 1 until (gSize - 1)) {
+                    val idx = gy * gSize + gx
+                    if (gridMask[idx]) {
+                        val d = (gx - seedGX) * (gx - seedGX) + (gy - seedGY) * (gy - seedGY)
+                        if (d < bestDist) { bestDist = d; startIdx = idx }
+                    }
+                }
+            }
+        }
+        if (startIdx == -1) return null
+
+        val visited = BooleanArray(gSize * gSize)
+        val queue = ArrayDeque<Int>()
+        queue.add(startIdx)
+        visited[startIdx] = true
+
+        val compCells = mutableListOf<Int>()
+        var touchesLeft = false; var touchesRight = false
+        var touchesTop = false; var touchesBottom = false
+
+        while (!queue.isEmpty()) {
+            val curr = queue.removeFirst()
+            val cx = curr % gSize
+            val cy = curr / gSize
+
+            if (cx <= 2) touchesLeft = true
+            if (cx >= gSize - 3) touchesRight = true
+            if (cy <= 2) touchesTop = true
+            if (cy >= gSize - 3) touchesBottom = true
+
+            compCells.add(curr)
+
+            for (ny in (cy - 1)..(cy + 1)) {
+                for (nx in (cx - 1)..(cx + 1)) {
+                    if (nx in 1 until (gSize - 1) && ny in 1 until (gSize - 1)) {
+                        val nIdx = ny * gSize + nx
+                        if (gridMask[nIdx] && !visited[nIdx]) {
+                            visited[nIdx] = true
+                            queue.add(nIdx)
+                        }
+                    }
+                }
+            }
+        }
+
+        val compCount = compCells.size
+        val totalGrid = gSize * gSize
+        val edgeCount = (if (touchesLeft) 1 else 0) + (if (touchesRight) 1 else 0) +
+            (if (touchesTop) 1 else 0) + (if (touchesBottom) 1 else 0)
+
+        if (compCount < 20 || compCount > (totalGrid * 0.78f).toInt() ||
+            edgeCount >= 4 || (edgeCount >= 3 && compCount > (totalGrid * 0.56f).toInt())
+        ) {
+            return null
+        }
+
+        // Unproject outer contour onto the low horizontal plane (minimizes tall-object parallax)
+        val projPlaneY = tableY + min(targetCenterY * 0.35f, 0.04f)
+        val wxList = mutableListOf<Float>()
+        val wzList = mutableListOf<Float>()
+        var sumWX = 0f
+        var sumWZ = 0f
+        val useAllCells = compCount < 120
+
+        for (cell in compCells) {
+            val cx = cell % gSize
+            val cy = cell / gSize
+            if (!useAllCells) {
+                val isInterior = visited[cell - 1] && visited[cell + 1] &&
+                    visited[cell - gSize] && visited[cell + gSize]
+                if (isInterior) continue
+            }
+            val sx = ((cx + 0.5f) / gSize) * sWidth
+            val sy = ((cy + 0.5f) / gSize) * sHeight
+            val pt3d = intersectScreenRayWithHorizontalPlane(sx, sy, sWidth, sHeight, invVpMatrix, projPlaneY) ?: continue
+            wxList.add(pt3d[0])
+            wzList.add(pt3d[2])
+            sumWX += pt3d[0]
+            sumWZ += pt3d[2]
+        }
+
+        val bCount = wxList.size
+        if (bCount < 12) return null
+
+        val barWX = sumWX / bCount
+        val barWZ = sumWZ / bCount
+
+        // 1° Rotating-Calipers sweep in true 3D world XZ space
+        var minArea = Float.MAX_VALUE
+        var maxArea = 0f
+        var bestRad = 0f
+        for (deg in 0 until 90) {
+            val rad = Math.toRadians(deg.toDouble()).toFloat()
+            val c = cos(rad); val s = sin(rad)
+            var min1 = Float.MAX_VALUE; var max1 = -Float.MAX_VALUE
+            var min2 = Float.MAX_VALUE; var max2 = -Float.MAX_VALUE
+
+            for (i in 0 until bCount) {
+                val dx = wxList[i] - barWX
+                val dz = wzList[i] - barWZ
+                val p1 = dx * c + dz * s
+                val p2 = -dx * s + dz * c
+                if (p1 < min1) min1 = p1
+                if (p1 > max1) max1 = p1
+                if (p2 < min2) min2 = p2
+                if (p2 > max2) max2 = p2
+            }
+            val area = (max1 - min1).coerceAtLeast(0.015f) * (max2 - min2).coerceAtLeast(0.015f)
+            if (area < minArea) {
+                minArea = area
+                bestRad = rad
+            }
+            if (area > maxArea) {
+                maxArea = area
+            }
+        }
+
+        // Rotationally symmetric footprints (round cakes / round bottles) have nearly constant OBB area
+        val areaRatio = maxArea / minArea.coerceAtLeast(1e-6f)
+        if (areaRatio < 1.06f) {
+            return OrientationResult(headingRad = atan2(camX - barWX, camZ - barWZ), isCircular = true)
+        }
+
+        val u1X = cos(bestRad); val u1Z = sin(bestRad)
+        val u2X = -u1Z; val u2Z = u1X
+
+        val camAngle = atan2(camX - barWX, camZ - barWZ)
+        val camDirX = sin(camAngle); val camDirZ = cos(camAngle)
+
+        val dot0 = u1X * camDirX + u1Z * camDirZ
+        val dot1 = -dot0
+        val dot2 = u2X * camDirX + u2Z * camDirZ
+        val dot3 = -dot2
+
+        val dots = floatArrayOf(dot0, dot1, dot2, dot3)
+        var bestIdx = 0
+        var maxDot = -Float.MAX_VALUE
+        for (i in 0 until 4) {
+            if (dots[i] > maxDot) { maxDot = dots[i]; bestIdx = i }
+        }
+
+        val headingAngle = when (bestIdx) {
+            0 -> atan2(u1X, u1Z)
+            1 -> atan2(-u1X, -u1Z)
+            2 -> atan2(u2X, u2Z)
+            else -> atan2(-u2X, -u2Z)
+        }
+
+        return OrientationResult(headingRad = headingAngle, isCircular = false)
     }
 
     private fun resetPointerPlacement() {
@@ -685,7 +1254,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getMarkerRadius(): Float {
-        // Floats comfortably outside the asset yet safely inside the camera orbit distance
         return (orbitRadius * 0.42f).coerceIn(0.085f, 0.52f)
     }
 
@@ -764,9 +1332,9 @@ class MainActivity : AppCompatActivity() {
                             (cp.tz() - tablePose.tz()).pow(2)
                     ) * 100f).roundToInt()
                     setTextIfChanged(valDist, "DIST: ${dCm}cm")
-                    setTextIfChanged(valAlign, "60 FPS")
+                    setTextIfChanged(valAlign, if (magicTouchInterpreter != null) "MT-READY" else "60 FPS")
                     setTextIfChanged(distIndicator, "◎ AIM POINTER AT ASSET BASE — TAP DROP", Color.parseColor("#3FB950"))
-                    setTextIfChanged(normalIndicator, "WORKS FOR ANY SIZE (EARBUDS → CAKES)", Color.parseColor("#58A6FF"))
+                    setTextIfChanged(normalIndicator, "MAGICTOUCH AUTO-ALIGNS FRONT ON DROP", Color.parseColor("#58A6FF"))
                     setTextIfChanged(centerIndicator, "STAND AT YOUR DESIRED FRONT DISTANCE", Color.parseColor("#8B949E"))
                 } else {
                     setTextIfChanged(distIndicator, "SCANNING FOR TABLE SURFACE...", Color.parseColor("#E3B341"))
@@ -793,7 +1361,6 @@ class MainActivity : AppCompatActivity() {
         val centerOrbWorld = getCenterOrbWorld(stablePose)
         val waypointDirWorld = getWaypointWorldDirection(currentStepIdx)
 
-        // Vector from Center Orb -> Camera
         val camFromCenterX = camPose.tx() - centerOrbWorld[0]
         val camFromCenterY = camPose.ty() - centerOrbWorld[1]
         val camFromCenterZ = camPose.tz() - centerOrbWorld[2]
@@ -809,7 +1376,6 @@ class MainActivity : AppCompatActivity() {
         val camDirFromCenterY = camFromCenterY / safeDist
         val camDirFromCenterZ = camFromCenterZ / safeDist
 
-        // 1. Orbital Position Error: angle between your camera position and the active waypoint ray
         val dotOrbit = (
             camDirFromCenterX * waypointDirWorld[0] +
                 camDirFromCenterY * waypointDirWorld[1] +
@@ -818,7 +1384,6 @@ class MainActivity : AppCompatActivity() {
         val orbitAngleErr = Math.toDegrees(acos(dotOrbit.toDouble())).toFloat()
         val isWaypointAligned = orbitAngleErr <= 12.0f
 
-        // 2. Centering Error: angle between camera look vector and the Center Target Orb
         val camForward = floatArrayOf(-camPose.zAxis[0], -camPose.zAxis[1], -camPose.zAxis[2])
         val dotCenter = (
             camForward[0] * (-camDirFromCenterX) +
@@ -828,7 +1393,6 @@ class MainActivity : AppCompatActivity() {
         val centAngleErr = Math.toDegrees(acos(dotCenter.toDouble())).toFloat()
         val isCentered = centAngleErr <= 12.0f
 
-        // 3. Distance Envelope centered on your adjustable orbitRadius
         val minOptDistCm = (orbitRadius * 0.72f * 100f).coerceAtLeast(16f)
         val maxOptDistCm = (orbitRadius * 1.40f * 100f).coerceAtLeast(36f)
         val idealLowCm = (orbitRadius * 0.85f * 100f).roundToInt()
@@ -963,7 +1527,6 @@ class MainActivity : AppCompatActivity() {
             val total = capturedThumbnails.size
             var uploaded = 0
 
-            // Approximate capture envelope passed to Modal for schema compatibility
             val estWidth = (orbitRadius * 0.65f).coerceIn(0.06f, 1.0f)
             val estHeight = (targetCenterY * 2.0f).coerceIn(0.04f, 0.85f)
 
@@ -1062,6 +1625,13 @@ class MainActivity : AppCompatActivity() {
             color = Color.argb(150, 88, 166, 255)
             style = Paint.Style.STROKE
             strokeWidth = 3.5f
+        }
+
+        private val frontTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#3FB950")
+            style = Paint.Style.STROKE
+            strokeWidth = 5.0f
+            strokeCap = Paint.Cap.ROUND
         }
 
         private val orbitRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1179,7 +1749,6 @@ class MainActivity : AppCompatActivity() {
                     if (i0 != null && i1 != null) canvas.drawLine(i0.x, i0.y, i1.x, i1.y, orbitRingPaint)
                 }
 
-                // Vertical center pin preview showing where the floating Center Orb will sit
                 val basePt = projectPoint(hp.tx(), hp.ty(), hp.tz(), screenW, screenH)
                 val tipPt = projectPoint(hp.tx(), hp.ty() + pinH, hp.tz(), screenW, screenH)
                 if (basePt != null && tipPt != null) {
@@ -1198,7 +1767,6 @@ class MainActivity : AppCompatActivity() {
             val centerOrb = getCenterOrbWorld(anchorPose)
             val markerR = getMarkerRadius()
 
-            // Screen-center iron-sight reticle + dwell auto-snap progress ring
             val reticleR = 64f
             hudCrosshairPaint.color = if (isAligned) Color.parseColor("#3FB950") else Color.argb(145, 255, 255, 255)
             hudCrosshairPaint.strokeWidth = if (isAligned) 4.5f else 3.0f
@@ -1210,7 +1778,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawArc(dwellArcRect, -90f, snapDwellProgress * 360f, false, dwellArcPaint)
             }
 
-            // 1. Subtle ground base circle + vertical stem up to Center Target Orb
+            // 1. Subtle ground ring + canonical front tick + orbital rings
             val groundY = anchorPose.ty()
             val ringSteps = 40
             val groundPts = arrayOfNulls<PointF>(ringSteps)
@@ -1245,6 +1813,21 @@ class MainActivity : AppCompatActivity() {
                 if (u0 != null && u1 != null && i % 2 == 0) canvas.drawLine(u0.x, u0.y, u1.x, u1.y, upperOrbitRingPaint)
             }
 
+            // Canonical Front (+Z) directional chevron on the ground ring so MagicTouch's rotation is visible
+            val fBase = rotateByAzimuth(0f, 0f, markerR * 0.85f, initialAzimuth)
+            val fTip = rotateByAzimuth(0f, 0f, markerR * 1.22f, initialAzimuth)
+            val fLeft = rotateByAzimuth(-markerR * 0.14f, 0f, markerR * 1.04f, initialAzimuth)
+            val fRight = rotateByAzimuth(markerR * 0.14f, 0f, markerR * 1.04f, initialAzimuth)
+            val pFBase = projectPoint(anchorPose.tx() + fBase[0], groundY, anchorPose.tz() + fBase[2], screenW, screenH)
+            val pFTip = projectPoint(anchorPose.tx() + fTip[0], groundY, anchorPose.tz() + fTip[2], screenW, screenH)
+            val pFLeft = projectPoint(anchorPose.tx() + fLeft[0], groundY, anchorPose.tz() + fLeft[2], screenW, screenH)
+            val pFRight = projectPoint(anchorPose.tx() + fRight[0], groundY, anchorPose.tz() + fRight[2], screenW, screenH)
+            if (pFBase != null && pFTip != null) {
+                canvas.drawLine(pFBase.x, pFBase.y, pFTip.x, pFTip.y, frontTickPaint)
+                if (pFLeft != null) canvas.drawLine(pFTip.x, pFTip.y, pFLeft.x, pFLeft.y, frontTickPaint)
+                if (pFRight != null) canvas.drawLine(pFTip.x, pFTip.y, pFRight.x, pFRight.y, frontTickPaint)
+            }
+
             val baseCenterPt = projectPoint(anchorPose.tx(), groundY, anchorPose.tz(), screenW, screenH)
             val orbPt = projectPoint(centerOrb[0], centerOrb[1], centerOrb[2], screenW, screenH)
             if (baseCenterPt != null && orbPt != null) {
@@ -1252,7 +1835,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(baseCenterPt.x, baseCenterPt.y, 6f, pointerDiskPaint)
             }
 
-            // 2. Draw all non-active orbital waypoint nodes (captured = green, pending = muted grey)
+            // 2. Non-active orbital waypoint nodes (captured = green, pending = muted grey)
             val greenColor = Color.parseColor("#3FB950")
             val activeRed = Color.parseColor("#F85149")
             val mutedGrey = Color.argb(140, 180, 195, 210)
@@ -1279,14 +1862,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // 3. Draw the Center Target Orb right at the middle of the asset
+            // 3. Center Target Orb right at the middle of the asset
             if (orbPt != null) {
                 centerOrbRingPaint.color = if (isAligned) greenColor else Color.parseColor("#58A6FF")
                 canvas.drawCircle(orbPt.x, orbPt.y, 18f, centerOrbRingPaint)
                 canvas.drawCircle(orbPt.x, orbPt.y, 6.5f, centerOrbCorePaint)
             }
 
-            // 4. Draw the Active Floating Waypoint Pointer + 3D Iron-Sight Line (or off-screen arrow)
+            // 4. Active Floating Waypoint Pointer + 3D Iron-Sight Line (or off-screen chevron)
             if (currentStepIdx < sequence.size) {
                 val activeDir = getWaypointWorldDirection(currentStepIdx)
                 val awx = centerOrb[0] + activeDir[0] * markerR
@@ -1300,13 +1883,11 @@ class MainActivity : AppCompatActivity() {
                     activePt.y in 120f..(screenH - 160f)
 
                 if (activePt != null && isOnScreen) {
-                    // 3D Iron-Sight laser line: aligns to a single dot when your camera hits the exact angle!
                     if (orbPt != null) {
                         sightlinePaint.color = Color.argb(200, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
                         canvas.drawLine(orbPt.x, orbPt.y, activePt.x, activePt.y, sightlinePaint)
                     }
 
-                    // Glowing outer halo + numbered waypoint orb
                     nodeFillPaint.color = Color.argb(65, Color.red(activeColor), Color.green(activeColor), Color.blue(activeColor))
                     canvas.drawCircle(activePt.x, activePt.y, 34f, nodeFillPaint)
 
@@ -1317,7 +1898,6 @@ class MainActivity : AppCompatActivity() {
 
                     canvas.drawText("${currentStepIdx + 1}", activePt.x, activePt.y + 9f, nodeLabelPaint)
                 } else {
-                    // Waypoint is behind or off-screen -> draw crisp edge chevron showing which way to orbit
                     drawOffscreenGuidanceArrow(canvas, awx, awy, awz, screenW, screenH, activeColor)
                 }
             }
