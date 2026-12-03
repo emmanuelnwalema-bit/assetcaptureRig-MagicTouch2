@@ -2,7 +2,11 @@ package com.example.assetcapturerig
 
 import android.content.Context
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.media.Image
 import android.media.ToneGenerator
 import android.opengl.Matrix
 import android.os.Bundle
@@ -10,17 +14,22 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.ar.core.Anchor
 import com.google.ar.core.Config
+import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.Plane
 import com.google.ar.core.Pose
+import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import io.github.sceneview.ar.ARSceneView
 import okhttp3.*
@@ -53,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var valDist: TextView
     private lateinit var valAlign: TextView
     private lateinit var valScale: TextView
+    private lateinit var torchToggleBtn: TextView
 
     private lateinit var distIndicator: TextView
     private lateinit var normalIndicator: TextView
@@ -74,7 +84,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (60 FPS Orbital Pointers + 3s Anti-Blur Timer)\n")
+    private val debugLog = StringBuilder("App Initialized (60 FPS Orbital Pointers + Auto Mid-Height + Drag + Torch)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -82,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var isPointerPlaced = false
     private var isCapturing = false
     private var isBatchUploading = false
+    private var isTorchEnabled = false
     private var lastFrame: Frame? = null
     private var centerAnchor: Anchor? = null
     private var trackedTablePlane: Plane? = null
@@ -107,12 +118,12 @@ class MainActivity : AppCompatActivity() {
     private val frameVpMatrix = FloatArray(16)
 
     // =========================================================
-    // ORBITAL CAPTURE DOME PARAMETERS (CLOSE DETAIL -> LARGE ASSETS)
+    // ORBITAL CAPTURE DOME PARAMETERS (TRUE ASSET MID-HEIGHT)
     // =========================================================
     private var orbitRadius = 0.22f
-    private val heightPresets = floatArrayOf(0.04f, 0.09f, 0.15f, 0.24f, 0.35f)
-    private var heightPresetIdx = 1
-    private var targetCenterY = heightPresets[heightPresetIdx]
+    private val heightPresets = floatArrayOf(0.015f, 0.03f, 0.05f, 0.08f, 0.12f, 0.18f, 0.28f, 0.40f)
+    private var targetCenterY = 0.03f
+    private var measuredAssetFullHeight = 0.06f
 
     private val capturedThumbnails = mutableMapOf<Int, Bitmap>()
     private val previewCardViews = mutableListOf<ImageView>()
@@ -175,6 +186,8 @@ class MainActivity : AppCompatActivity() {
 
         actionButton.text = "DROP ASSET POINTER"
 
+        setupTorchToggleButton()
+
         // Lift status banner above the center aiming zone
         (distIndicator.parent as? View)?.let { hudBanner ->
             hudBanner.post {
@@ -193,12 +206,19 @@ class MainActivity : AppCompatActivity() {
 
         buildThumbnailStrip()
 
-        // Pure 60 FPS ARCore SLAM + horizontal plane tracking (zero ML overhead)
-        sceneView.sessionConfiguration = { _, config ->
+        // 60 FPS ARCore SLAM + horizontal planes + passive depth (sampled once on Drop) + Torch
+        sceneView.sessionConfiguration = { session, config ->
             config.focusMode = Config.FocusMode.AUTO
             config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
             config.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-            config.depthMode = Config.DepthMode.DISABLED
+            if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                config.depthMode = Config.DepthMode.AUTOMATIC
+            }
+            config.flashMode = if (isTorchEnabled && isFlashAvailable(session)) {
+                Config.FlashMode.TORCH
+            } else {
+                Config.FlashMode.OFF
+            }
         }
 
         sceneView.planeRenderer.isEnabled = false
@@ -232,15 +252,18 @@ class MainActivity : AppCompatActivity() {
         btnScaleUp.setOnClickListener { adjustOrbitRadius(1.14f) }
         btnScaleDown.setOnClickListener { adjustOrbitRadius(0.88f) }
 
-        // Tap readout to cycle Center Target Orb height (flat gadgets -> tall bottles -> cakes)
+        // Tap readout to step through fine height presets (or drag vertically anywhere on screen)
         scaleReadout.setOnClickListener {
-            heightPresetIdx = (heightPresetIdx + 1) % heightPresets.size
-            targetCenterY = heightPresets[heightPresetIdx]
+            val nextIdx = heightPresets.indexOfFirst { it > targetCenterY + 0.004f }
+            targetCenterY = heightPresets[if (nextIdx >= 0) nextIdx else 0]
+            measuredAssetFullHeight = (targetCenterY * 2.0f).coerceIn(0.02f, 0.85f)
+            alignStartTime = null
+            lastCountdownBeepSec = 0
             updateScaleLabels()
             requestOverlayRedraw()
             Toast.makeText(
                 this,
-                "Center Orb Height: ${(targetCenterY * 100).roundToInt()}cm (Long-press to re-drop pointer)",
+                "Center Orb Height: ${formatCm(targetCenterY)} (Drag screen up/down to fine-tune)",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -267,12 +290,141 @@ class MainActivity : AppCompatActivity() {
         updateScaleLabels()
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (isTorchEnabled) {
+            setTorchEnabled(false, showToast = false)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         try {
+            if (isTorchEnabled) {
+                setTorchEnabled(false, showToast = false)
+            }
             centerAnchor?.detach()
             centerAnchor = null
         } catch (e: Exception) {}
+    }
+
+    // =========================================================================
+    // LIVE ARCORE FLASHLIGHT (TORCH) API CONTROL
+    // =========================================================================
+    private fun setupTorchToggleButton() {
+        val density = resources.displayMetrics.density
+        val padH = (10 * density).roundToInt()
+        val padV = (6 * density).roundToInt()
+        val topMarginPx = (8 * density).roundToInt()
+
+        torchToggleBtn = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(padH, padV, padH, padV)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                setTorchEnabled(!isTorchEnabled, showToast = true)
+            }
+        }
+
+        val telemetryBox = valScale.parent as? LinearLayout
+        if (telemetryBox != null) {
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = topMarginPx
+            }
+            telemetryBox.addView(torchToggleBtn, lp)
+        } else {
+            val lp = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = (118 * density).roundToInt()
+                rightMargin = (12 * density).roundToInt()
+            }
+            rootLayout.addView(torchToggleBtn, lp)
+        }
+
+        updateTorchButtonUI()
+    }
+
+    private fun isFlashAvailable(session: Session): Boolean {
+        return runCatching {
+            val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = session.cameraConfig.cameraId
+            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+            characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        }.getOrDefault(false)
+    }
+
+    private fun setTorchEnabled(enable: Boolean, showToast: Boolean) {
+        val session = sceneView.session
+        if (session == null) {
+            isTorchEnabled = false
+            updateTorchButtonUI()
+            if (showToast) {
+                Toast.makeText(this, "AR camera initializing — try again in a moment", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        if (enable && !isFlashAvailable(session)) {
+            isTorchEnabled = false
+            updateTorchButtonUI()
+            logDebug("⚠️ Flashlight unavailable for active AR camera config")
+            if (showToast) {
+                Toast.makeText(this, "Flashlight not supported on this camera", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        try {
+            val config = session.config
+            config.flashMode = if (enable) Config.FlashMode.TORCH else Config.FlashMode.OFF
+            session.configure(config)
+            isTorchEnabled = enable
+            updateTorchButtonUI()
+            logDebug("✓ ARCore Torch ${if (enable) "ON" else "OFF"}")
+        } catch (e: Exception) {
+            isTorchEnabled = false
+            updateTorchButtonUI()
+            logDebug("❌ Torch Toggle Failed: ${e.javaClass.simpleName}: ${e.message}")
+            if (showToast) {
+                Toast.makeText(this, "Unable to toggle flashlight right now", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun updateTorchButtonUI() {
+        val density = resources.displayMetrics.density
+        val bg = GradientDrawable().apply {
+            cornerRadius = 8f * density
+            if (isTorchEnabled) {
+                setColor(Color.parseColor("#3B2E0D"))
+                setStroke((1.5f * density).roundToInt(), Color.parseColor("#E3B341"))
+            } else {
+                setColor(Color.parseColor("#161B22"))
+                setStroke((1f * density).roundToInt(), Color.parseColor("#30363D"))
+            }
+        }
+        torchToggleBtn.background = bg
+        if (isTorchEnabled) {
+            torchToggleBtn.text = "⚡ FLASH: ON"
+            torchToggleBtn.setTextColor(Color.parseColor("#F2CC60"))
+        } else {
+            torchToggleBtn.text = "FLASH: OFF"
+            torchToggleBtn.setTextColor(Color.parseColor("#8B949E"))
+        }
+    }
+
+    private fun formatCm(meters: Float): String {
+        val cm = meters * 100f
+        return if (cm < 10f) String.format(Locale.US, "%.1fcm", cm) else "${cm.roundToInt()}cm"
     }
 
     private fun requestOverlayRedraw() {
@@ -340,13 +492,13 @@ class MainActivity : AppCompatActivity() {
 
             val badge = TextView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
-                    gravity = android.view.Gravity.BOTTOM
+                    gravity = Gravity.BOTTOM
                 }
                 text = "${i + 1}"
                 textSize = 9f
                 setTextColor(Color.WHITE)
                 setBackgroundColor(Color.parseColor("#B30D1117"))
-                gravity = android.view.Gravity.CENTER
+                gravity = Gravity.CENTER
             }
 
             frame.addView(iv)
@@ -378,8 +530,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateScaleLabels() {
         val rCm = (orbitRadius * 100).roundToInt()
-        val hCm = (targetCenterY * 100).roundToInt()
-        scaleReadout.text = "ORBIT: ${rCm}cm | H: ${hCm}cm"
+        scaleReadout.text = "ORBIT: ${rCm}cm | H: ${formatCm(targetCenterY)}"
         valScale.text = "ORBIT: ${rCm}cm"
     }
 
@@ -403,7 +554,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // ANTI-CAKE-TOP DUAL-RING TABLE-PLANE GROUNDING
+    // ANTI-CAKE-TOP DUAL-RING TABLE-PLANE GROUNDING + ONE-SHOT HEIGHT PROBE
     // =========================================================================
     private fun followSubsumedPlane(plane: Plane): Plane {
         var p = plane
@@ -523,6 +674,128 @@ class MainActivity : AppCompatActivity() {
         return Pair(null, null)
     }
 
+    /**
+     * One-shot height probe executed strictly when the user taps DROP ASSET POINTER.
+     * Samples a 7x9 upward column over the pointer in ARCore's 16-bit depth map, filtered to a
+     * tight 18cm horizontal cylinder above the anchor so background walls never skew the height.
+     */
+    private fun measureAssetHeightAtAnchor(
+        frame: Frame,
+        invVpMatrix: FloatArray,
+        tableY: Float,
+        anchorX: Float,
+        anchorZ: Float
+    ): Float {
+        val sW = sceneView.width.toFloat()
+        val sH = sceneView.height.toFloat()
+        if (sW <= 0f || sH <= 0f) return 0f
+
+        val cx = sW * 0.5f
+        val cy = sH * 0.5f
+        val minDim = min(sW, sH)
+        val cylinderRadiusM = 0.18f
+
+        var depthImg: Image? = null
+        try {
+            depthImg = frame.acquireDepthImage16Bits()
+            val dW = depthImg.width
+            val dH = depthImg.height
+            val plane = depthImg.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            val pixStride = plane.pixelStride
+
+            val cols = 7
+            val rows = 9
+            val viewPts = FloatArray(cols * rows * 2)
+            val texPts = FloatArray(cols * rows * 2)
+            var idx = 0
+            for (r in 0 until rows) {
+                val tY = r / (rows - 1f)
+                // Bias upward from screen center (cy + 6% up to cy - 34%) where the object body rises
+                val sy = (cy + (0.06f - 0.40f * tY) * minDim).coerceIn(8f, sH - 9f)
+                for (c in 0 until cols) {
+                    val tX = (c / (cols - 1f)) * 2f - 1f
+                    val sx = (cx + tX * 0.14f * minDim).coerceIn(8f, sW - 9f)
+                    viewPts[idx++] = sx
+                    viewPts[idx++] = sy
+                }
+            }
+
+            frame.transformCoordinates2d(
+                Coordinates2d.VIEW, viewPts,
+                Coordinates2d.TEXTURE_NORMALIZED, texPts
+            )
+
+            val camPose = frame.camera.pose
+            val camFwdX = -camPose.zAxis[0]
+            val camFwdY = -camPose.zAxis[1]
+            val camFwdZ = -camPose.zAxis[2]
+
+            val heights = mutableListOf<Float>()
+            for (i in 0 until (cols * rows)) {
+                val dx = (texPts[i * 2] * dW).toInt().coerceIn(0, dW - 1)
+                val dy = (texPts[i * 2 + 1] * dH).toInt().coerceIn(0, dH - 1)
+                val off = dy * rowStride + dx * pixStride
+                val lo = buf.get(off).toInt() and 0xFF
+                val hi = buf.get(off + 1).toInt() and 0xFF
+                val depthMm = lo or (hi shl 8)
+                if (depthMm !in 80..2200) continue
+
+                val sx = viewPts[i * 2]
+                val sy = viewPts[i * 2 + 1]
+                val ray = unprojectScreenRay(sx, sy, sW, sH, invVpMatrix) ?: continue
+                val cosTheta = ray[3] * camFwdX + ray[4] * camFwdY + ray[5] * camFwdZ
+                if (cosTheta <= 0.25f) continue
+
+                val rayDist = (depthMm * 0.001f) / cosTheta
+                val wx = ray[0] + rayDist * ray[3]
+                val wy = ray[1] + rayDist * ray[4]
+                val wz = ray[2] + rayDist * ray[5]
+
+                val radialDist = sqrt((wx - anchorX).pow(2) + (wz - anchorZ).pow(2))
+                val hAbove = wy - tableY
+                if (radialDist <= cylinderRadiusM && hAbove in 0.008f..0.75f) {
+                    heights.add(hAbove)
+                }
+            }
+
+            if (heights.size >= 4) {
+                heights.sort()
+                val p88 = heights[(heights.size * 0.88f).toInt().coerceAtMost(heights.lastIndex)]
+                return p88.coerceIn(0.018f, 0.75f)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { depthImg?.close() } catch (_: Exception) {}
+        }
+
+        // Sparse feature point cloud fallback if 16-bit depth isn't supported or ready
+        try {
+            val pc = frame.acquirePointCloud()
+            val pBuf = pc.points
+            val pCount = pBuf.remaining() / 4
+            val pcHeights = mutableListOf<Float>()
+            for (p in 0 until pCount) {
+                if (pBuf.get(p * 4 + 3) < 0.20f) continue
+                val px = pBuf.get(p * 4) - anchorX
+                val py = pBuf.get(p * 4 + 1) - tableY
+                val pz = pBuf.get(p * 4 + 2) - anchorZ
+                if (py in 0.008f..0.70f && sqrt(px * px + pz * pz) <= cylinderRadiusM) {
+                    pcHeights.add(py)
+                }
+            }
+            pc.close()
+            if (pcHeights.size >= 3) {
+                pcHeights.sort()
+                val p88 = pcHeights[(pcHeights.size * 0.88f).toInt().coerceAtMost(pcHeights.lastIndex)]
+                return p88.coerceIn(0.018f, 0.70f)
+            }
+        } catch (_: Exception) {}
+
+        return 0f
+    }
+
     private fun createStabilizedTableAnchor(x: Float, y: Float, z: Float): Anchor? {
         val identityQuat = floatArrayOf(0f, 0f, 0f, 1f)
         val rootPlane = getActiveRootPlane()
@@ -577,7 +850,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // PHASE 1 -> PHASE 2: DROP CENTER POINTER (LOCKED DIRECTLY TO CAMERA ANGLE)
+    // PHASE 1 -> PHASE 2: DROP POINTER + ONE-SHOT LITERAL MID-HEIGHT AUTO-FIT
     // =========================================================================
     private fun placeCenterPointer() {
         val frame = lastFrame ?: return
@@ -599,6 +872,34 @@ class MainActivity : AppCompatActivity() {
         centerAnchor = anchor
         resetAnchorDamper(anchor.pose)
 
+        val vMat = FloatArray(16)
+        val pMat = FloatArray(16)
+        val vpMat = FloatArray(16)
+        val invVpMat = FloatArray(16)
+        frame.camera.getViewMatrix(vMat, 0)
+        frame.camera.getProjectionMatrix(pMat, 0, 0.03f, 50.0f)
+        Matrix.multiplyMM(vpMat, 0, pMat, 0, vMat, 0)
+
+        // Probe literal asset height once right over the anchor and place the orb at 50% mid-height
+        var autoMeasured = false
+        if (Matrix.invertM(invVpMat, 0, vpMat, 0)) {
+            val detectedFullH = measureAssetHeightAtAnchor(
+                frame = frame,
+                invVpMatrix = invVpMat,
+                tableY = tableY,
+                anchorX = anchor.pose.tx(),
+                anchorZ = anchor.pose.tz()
+            )
+            if (detectedFullH > 0.015f) {
+                measuredAssetFullHeight = detectedFullH
+                targetCenterY = (detectedFullH * 0.50f).coerceIn(0.012f, 0.45f)
+                autoMeasured = true
+            }
+        }
+        if (!autoMeasured) {
+            measuredAssetFullHeight = (targetCenterY * 2.0f).coerceIn(0.03f, 0.85f)
+        }
+
         val camPose = frame.camera.pose
         val dx = camPose.tx() - anchor.pose.tx()
         val dy = camPose.ty() - (tableY + targetCenterY)
@@ -614,13 +915,6 @@ class MainActivity : AppCompatActivity() {
         lastCountdownBeepSec = 0
         lastHudCountdownSec = 0
 
-        val vMat = FloatArray(16)
-        val pMat = FloatArray(16)
-        val vpMat = FloatArray(16)
-        frame.camera.getViewMatrix(vMat, 0)
-        frame.camera.getProjectionMatrix(pMat, 0, 0.03f, 50.0f)
-        Matrix.multiplyMM(vpMat, 0, pMat, 0, vMat, 0)
-
         overlayView.updateLockedSnapshot(vpMat, anchor.pose, camPose, 0f, 0)
 
         actionButton.visibility = View.GONE
@@ -633,10 +927,11 @@ class MainActivity : AppCompatActivity() {
         updateScaleLabels()
         requestOverlayRedraw()
 
-        logDebug("✓ Pointer Dropped | Orbit: ${(orbitRadius * 100).roundToInt()}cm | Center H: ${(targetCenterY * 100).roundToInt()}cm")
+        val heightTag = if (autoMeasured) "Auto-H" else "Default-H"
+        logDebug("✓ Pointer Dropped | Orbit: ${(orbitRadius * 100).roundToInt()}cm | $heightTag: ${formatCm(targetCenterY)} (Asset ~${formatCm(measuredAssetFullHeight)})")
         Toast.makeText(
             this,
-            "Pointer locked (${(orbitRadius * 100).roundToInt()}cm orbit). Use +/- or tap H to adjust.",
+            "Orb height: ${formatCm(targetCenterY)} — drag screen up/down to fine-tune",
             Toast.LENGTH_SHORT
         ).show()
 
@@ -694,7 +989,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getMarkerRadius(): Float {
-        // Scales tightly for close-up detail capture without clipping near the camera lens
         return (orbitRadius * 0.38f).coerceIn(0.055f, 0.52f)
     }
 
@@ -773,10 +1067,10 @@ class MainActivity : AppCompatActivity() {
                             (cp.tz() - tablePose.tz()).pow(2)
                     ) * 100f).roundToInt()
                     setTextIfChanged(valDist, "DIST: ${dCm}cm")
-                    setTextIfChanged(valAlign, "60 FPS")
+                    setTextIfChanged(valAlign, "H: ${formatCm(targetCenterY)}")
                     setTextIfChanged(distIndicator, "◎ AIM POINTER AT ASSET BASE — TAP DROP", Color.parseColor("#3FB950"))
-                    setTextIfChanged(normalIndicator, "YOUR FACING ANGLE SETS CANONICAL FRONT", Color.parseColor("#58A6FF"))
-                    setTextIfChanged(centerIndicator, "STAND CLOSE FOR MAXIMUM ASSET DETAIL", Color.parseColor("#8B949E"))
+                    setTextIfChanged(normalIndicator, "AUTO-MEASURES ASSET MID-HEIGHT ON DROP", Color.parseColor("#58A6FF"))
+                    setTextIfChanged(centerIndicator, "DRAG UP/DOWN ANYTIME TO ADJUST ORB HEIGHT", Color.parseColor("#8B949E"))
                 } else {
                     setTextIfChanged(distIndicator, "SCANNING FOR TABLE SURFACE...", Color.parseColor("#E3B341"))
                     setTextIfChanged(normalIndicator, "SWEEP PHONE SLOWLY OVER TABLE", Color.parseColor("#8B949E"))
@@ -846,7 +1140,7 @@ class MainActivity : AppCompatActivity() {
         val isCentered = centAngleErr <= angleTol
 
         val actualTiltDeg = Math.toDegrees(asin((-camForward[1]).coerceIn(-1.0f, 1.0f).toDouble())).roundToInt()
-        val isReadyToCapture = isWaypointAligned && isCentered && isDistanceOptimal
+        val isReadyToCapture = isWaypointAligned && isCentered && isDistanceOptimal && !overlayView.isDraggingHeight
 
         var snapProgress = 0f
         var countdownSec = 0
@@ -995,7 +1289,7 @@ class MainActivity : AppCompatActivity() {
             var uploaded = 0
 
             val estWidth = (orbitRadius * 0.65f).coerceIn(0.06f, 1.0f)
-            val estHeight = (targetCenterY * 2.0f).coerceIn(0.04f, 0.85f)
+            val estHeight = measuredAssetFullHeight.coerceIn(0.02f, 0.85f)
 
             for (entry in capturedThumbnails.entries.sortedBy { it.key }) {
                 val idx = entry.key
@@ -1056,11 +1350,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS FLOATING 3D POINTER, ORBITAL WAYPOINTS & 3-SECOND COUNTDOWN HUD
+    // 60 FPS FLOATING 3D POINTER, LIVE HEIGHT DRAG & 3-SECOND COUNTDOWN HUD
     // =========================================================================
     inner class OrbitalPointerOverlayView(context: Context) : View(context) {
 
         var isAligned = false
+        var isDraggingHeight = false
+
+        private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private var dragStartY = 0f
+        private var dragStartHeight = 0f
 
         private var hasSnapshot = false
         private val vpMatrix = FloatArray(16)
@@ -1074,7 +1373,49 @@ class MainActivity : AppCompatActivity() {
         private val scratchWorldVec = FloatArray(4)
         private val dwellArcRect = RectF()
         private val timerBadgeRect = RectF()
+        private val dragBadgeRect = RectF()
         private val arrowPath = Path()
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (fullPreviewLayout.visibility == View.VISIBLE) return false
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartY = event.y
+                    dragStartHeight = targetCenterY
+                    isDraggingHeight = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = dragStartY - event.y
+                    if (!isDraggingHeight && abs(dy) > touchSlopPx) {
+                        isDraggingHeight = true
+                        alignStartTime = null
+                        lastCountdownBeepSec = 0
+                    }
+                    if (isDraggingHeight && height > 0) {
+                        // Adaptive vertical drag sensitivity: ultra-fine up close, wider range when stepped back
+                        val spanMeters = (orbitRadius * 1.15f).coerceIn(0.22f, 0.70f)
+                        val deltaMeters = (dy / (height * 0.65f)) * spanMeters
+                        val rawH = (dragStartHeight + deltaMeters).coerceIn(0.010f, 0.55f)
+                        // Snap to clean 0.5cm increments
+                        targetCenterY = (rawH * 200f).roundToInt() / 200f
+                        measuredAssetFullHeight = (targetCenterY * 2.0f).coerceIn(0.02f, 0.85f)
+                        updateScaleLabels()
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDraggingHeight) {
+                        isDraggingHeight = false
+                        invalidate()
+                    }
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
 
         fun updatePreLockSnapshot(vpMat: FloatArray, hitPose: Pose?) {
             System.arraycopy(vpMat, 0, vpMatrix, 0, 16)
@@ -1198,6 +1539,13 @@ class MainActivity : AppCompatActivity() {
             textAlign = Paint.Align.CENTER
         }
 
+        private val dragTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F2CC60")
+            textSize = 28f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
         private val offscreenArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#F85149")
             style = Paint.Style.FILL
@@ -1208,6 +1556,21 @@ class MainActivity : AppCompatActivity() {
             style = Paint.Style.FILL
         }
 
+        private fun drawDragHeightPill(canvas: Canvas, anchorPt: PointF, screenW: Float) {
+            val label = "↕ H: ${formatCm(targetCenterY)}"
+            val pillW = 190f
+            val pillH = 48f
+            val left = (anchorPt.x + 28f).coerceAtMost(screenW - pillW - 16f)
+            val top = anchorPt.y - pillH * 0.5f
+            dragBadgeRect.set(left, top, left + pillW, top + pillH)
+
+            canvas.drawRoundRect(dragBadgeRect, 14f, 14f, timerBadgeBgPaint)
+            timerBadgeBorderPaint.color = Color.parseColor("#E3B341")
+            canvas.drawRoundRect(dragBadgeRect, 14f, 14f, timerBadgeBorderPaint)
+            val ty = dragBadgeRect.centerY() - (dragTextPaint.descent() + dragTextPaint.ascent()) * 0.5f
+            canvas.drawText(label, dragBadgeRect.centerX(), ty, dragTextPaint)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (!hasSnapshot) return
@@ -1216,6 +1579,7 @@ class MainActivity : AppCompatActivity() {
             val screenH = height.toFloat()
             val cx = screenW * 0.5f
             val cy = screenH * 0.5f
+            val goldColor = Color.parseColor("#E3B341")
 
             // =========================================================================
             // PHASE 1: 60 FPS TABLE POINTER PLACEMENT
@@ -1252,10 +1616,16 @@ class MainActivity : AppCompatActivity() {
                 val basePt = projectPoint(hp.tx(), hp.ty(), hp.tz(), screenW, screenH)
                 val tipPt = projectPoint(hp.tx(), hp.ty() + pinH, hp.tz(), screenW, screenH)
                 if (basePt != null && tipPt != null) {
+                    stemPaint.color = if (isDraggingHeight) goldColor else Color.argb(170, 88, 166, 255)
+                    stemPaint.strokeWidth = if (isDraggingHeight) 5.0f else 3.0f
+                    centerOrbRingPaint.color = if (isDraggingHeight) goldColor else Color.argb(230, 88, 166, 255)
                     canvas.drawLine(basePt.x, basePt.y, tipPt.x, tipPt.y, stemPaint)
                     canvas.drawCircle(basePt.x, basePt.y, 7f, centerOrbCorePaint)
                     canvas.drawCircle(tipPt.x, tipPt.y, 13f, centerOrbRingPaint)
                     canvas.drawCircle(tipPt.x, tipPt.y, 5f, centerOrbCorePaint)
+                    if (isDraggingHeight) {
+                        drawDragHeightPill(canvas, tipPt, screenW)
+                    }
                 }
                 return
             }
@@ -1320,6 +1690,8 @@ class MainActivity : AppCompatActivity() {
             val baseCenterPt = projectPoint(anchorPose.tx(), groundY, anchorPose.tz(), screenW, screenH)
             val orbPt = projectPoint(centerOrb[0], centerOrb[1], centerOrb[2], screenW, screenH)
             if (baseCenterPt != null && orbPt != null) {
+                stemPaint.color = if (isDraggingHeight) goldColor else Color.argb(170, 88, 166, 255)
+                stemPaint.strokeWidth = if (isDraggingHeight) 5.5f else 3.0f
                 canvas.drawLine(baseCenterPt.x, baseCenterPt.y, orbPt.x, orbPt.y, stemPaint)
                 canvas.drawCircle(baseCenterPt.x, baseCenterPt.y, 6f, pointerDiskPaint)
             }
@@ -1353,9 +1725,16 @@ class MainActivity : AppCompatActivity() {
 
             // 3. Center Target Orb
             if (orbPt != null) {
-                centerOrbRingPaint.color = if (isAligned) greenColor else Color.parseColor("#58A6FF")
+                centerOrbRingPaint.color = when {
+                    isDraggingHeight -> goldColor
+                    isAligned -> greenColor
+                    else -> Color.parseColor("#58A6FF")
+                }
                 canvas.drawCircle(orbPt.x, orbPt.y, 18f, centerOrbRingPaint)
                 canvas.drawCircle(orbPt.x, orbPt.y, 6.5f, centerOrbCorePaint)
+                if (isDraggingHeight) {
+                    drawDragHeightPill(canvas, orbPt, screenW)
+                }
             }
 
             // 4. Active Floating Waypoint Pointer + 3D Iron-Sight Line (or off-screen chevron)
@@ -1413,6 +1792,7 @@ class MainActivity : AppCompatActivity() {
                 timerBadgeRect.set(cx - badgeW * 0.5f, badgeTop, cx + badgeW * 0.5f, badgeBottom)
 
                 canvas.drawRoundRect(timerBadgeRect, 18f, 18f, timerBadgeBgPaint)
+                timerBadgeBorderPaint.color = greenColor
                 canvas.drawRoundRect(timerBadgeRect, 18f, 18f, timerBadgeBorderPaint)
 
                 val textY = timerBadgeRect.centerY() - (timerTextPaint.descent() + timerTextPaint.ascent()) * 0.5f
