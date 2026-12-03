@@ -55,10 +55,6 @@ android {
         buildConfig = true
     }
 
-    androidResources {
-        noCompress += listOf("tflite", "lite")
-    }
-
     packaging {
         resources {
             excludes += listOf(
@@ -85,12 +81,9 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
 
-    // ARCore & Sceneview
-    implementation("com.google.ar:core:1.41.0")
+    // ARCore 1.45.0+ (required for Config.FlashMode.TORCH) & Sceneview
+    implementation("com.google.ar:core:1.45.0")
     implementation("io.github.sceneview:arsceneview:2.2.1")
-
-    // On-Device Segmentation (magic_touch.tflite)
-    implementation("org.tensorflow:tensorflow-lite:2.14.0")
 
     // Networking for Modal Batch Upload
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
