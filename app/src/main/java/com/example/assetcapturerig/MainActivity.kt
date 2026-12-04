@@ -39,6 +39,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.*
@@ -86,13 +87,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (Auto-Drop Baseline + 5-Shot Cardinal Pointers + Roll Level)\n")
+    private val debugLog = StringBuilder("App Initialized (Baseline Matrix -> Auto Edge Center -> 5-Shot Cardinal Rig)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private enum class RigStage {
+        ALIGN_MATRIX,   // Stage 1: Table scan -> Baseline + adjacent line matrix auto-drop
+        VERIFY_BOUNDS,  // Stage 2: Auto-detected 4 edges + computed center pointer + live edge trim
+        CAPTURE         // Stage 3: Locked 5-shot cardinal capture with rectangular arms & horizon leveler
+    }
+
+    private var stage = RigStage.ALIGN_MATRIX
     private var currentStepIdx = 0
     private var isBaselinePlaced = false
-    private var isPointerPlaced = false
     private var isCapturing = false
     private var isBatchUploading = false
     private var isTorchEnabled = false
@@ -102,6 +109,15 @@ class MainActivity : AppCompatActivity() {
     private var trackedTablePlane: Plane? = null
     private var baselineAzimuth = 0f
     private var initialAzimuth = 0f
+
+    // Baseline matrix front edge offset (+Z toward camera so pre-placed assets sit behind it)
+    private val frontLineZ = 0.065f
+
+    // 4 Detected / Editable Asset Edges in baselineAnchor local (u=Right, v=Front) coordinates
+    private var boxUMin = -0.045f
+    private var boxUMax = 0.045f
+    private var boxVMin = -0.025f
+    private var boxVMax = 0.065f
 
     // 3-Second Anti-Blur Countdown State
     private val captureHoldDurationMs = 3000L
@@ -123,10 +139,12 @@ class MainActivity : AppCompatActivity() {
     private val frameVpMatrix = FloatArray(16)
 
     // =========================================================
-    // ASSET-DRIVEN ARM LENGTH & LENS-FOV CAPTURE ENVELOPE
+    // RECTANGULAR ASSET DIMENSIONS & ARM CLEARANCES
     // =========================================================
-    private var assetRadius = 0.035f
-    private var armRadius = 0.060f
+    private var assetWidth = 0.09f      // Left-Right (uMax - uMin)
+    private var assetDepth = 0.09f      // Front-Back (vMax - vMin)
+    private var armHalfX = 0.070f       // Right/Left pointer arm clearance
+    private var armHalfZ = 0.070f       // Front/Back pointer arm clearance
     private var hasManualArmOverride = false
     private val heightPresets = floatArrayOf(0.015f, 0.03f, 0.05f, 0.08f, 0.12f, 0.18f, 0.28f, 0.40f)
     private var targetCenterY = 0.03f
@@ -143,13 +161,22 @@ class MainActivity : AppCompatActivity() {
         val targetOrbit: Int
     )
 
-    private data class AssetBoundsProbe(
-        val radiusM: Float,
+    private data class MatrixScanResult(
+        val uMin: Float,
+        val uMax: Float,
+        val vMin: Float,
+        val vMax: Float,
         val fullHeightM: Float,
         val detected: Boolean
     )
 
-    // Streamlined 5-shot cardinal capture set aligned to the tabletop baseline
+    private data class DepthSampleUVH(
+        val u: Float,
+        val v: Float,
+        val h: Float,
+        val cellIdx: Int
+    )
+
     private val sequence = listOf(
         SequenceStep("front", "1. FRONT (0° LEVEL)", "SQUARE TO FRONT BASELINE", 0, 0),
         SequenceStep("right", "2. RIGHT PROFILE (0° LEVEL)", "SQUARE TO RIGHT BASELINE", 0, 90),
@@ -215,7 +242,7 @@ class MainActivity : AppCompatActivity() {
 
         buildThumbnailStrip()
 
-        // 60 FPS ARCore SLAM + horizontal planes + passive depth (sampled once on Drop) + Torch
+        // 60 FPS ARCore SLAM + horizontal planes + passive depth (sampled once on Drop/Re-Scan) + Torch
         sceneView.sessionConfiguration = { session, config ->
             config.focusMode = Config.FocusMode.AUTO
             config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
@@ -239,7 +266,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         actionButton.setOnClickListener {
-            if (!isPointerPlaced) placeCenterPointer()
+            when (stage) {
+                RigStage.ALIGN_MATRIX -> scanMatrixAndDropPointer()
+                RigStage.VERIFY_BOUNDS -> confirmPointerAndStartCapture()
+                RigStage.CAPTURE -> {}
+            }
         }
 
         forceSnapBtn.setOnClickListener {
@@ -258,10 +289,9 @@ class MainActivity : AppCompatActivity() {
             fullPreviewLayout.visibility = View.GONE
         }
 
-        btnScaleUp.setOnClickListener { adjustArmRadius(1.14f) }
-        btnScaleDown.setOnClickListener { adjustArmRadius(0.88f) }
+        btnScaleUp.setOnClickListener { adjustArmScale(1.14f) }
+        btnScaleDown.setOnClickListener { adjustArmScale(0.88f) }
 
-        // Tap readout to step through fine height presets (auto-updates FOV capture distance & arms)
         scaleReadout.setOnClickListener {
             val nextIdx = heightPresets.indexOfFirst { it > targetCenterY + 0.004f }
             targetCenterY = heightPresets[if (nextIdx >= 0) nextIdx else 0]
@@ -273,15 +303,14 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
 
-        // Long-press readout to re-drop the baseline & center pointer
         scaleReadout.setOnLongClickListener {
             if (capturedThumbnails.isEmpty()) {
-                resetPointerPlacement()
+                resetToBaselineStage()
             } else {
                 AlertDialog.Builder(this)
-                    .setTitle("Re-Drop Baseline & Pointer?")
-                    .setMessage("Returns to baseline aiming mode (your captured plates stay saved).")
-                    .setPositiveButton("Re-Drop") { _, _ -> resetPointerPlacement() }
+                    .setTitle("Re-Drop Baseline & Matrix?")
+                    .setMessage("Returns to baseline alignment mode (your captured plates stay saved).")
+                    .setPositiveButton("Re-Drop") { _, _ -> resetToBaselineStage() }
                     .setNegativeButton("Cancel", null)
                     .show()
             }
@@ -316,7 +345,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // LIVE ARCORE FLASHLIGHT (TORCH) & BASELINE RE-SET CONTROLS
+    // LIVE ARCORE FLASHLIGHT (TORCH) & BASELINE / RE-SCAN CONTROLS
     // =========================================================================
     private fun setupTelemetryButtons() {
         val density = resources.displayMetrics.density
@@ -352,7 +381,19 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                reDropBaselineNow()
+                when (stage) {
+                    RigStage.ALIGN_MATRIX -> reDropBaselineNow()
+                    RigStage.VERIFY_BOUNDS -> scanMatrixAndDropPointer()
+                    RigStage.CAPTURE -> {}
+                }
+            }
+            setOnLongClickListener {
+                if (stage == RigStage.VERIFY_BOUNDS) {
+                    resetToBaselineStage()
+                    true
+                } else {
+                    false
+                }
             }
         }
 
@@ -504,7 +545,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sv = ScrollView(this).apply { addView(tv) }
             AlertDialog.Builder(this)
-                .setTitle("Cardinal Baseline Capture Diagnostics")
+                .setTitle("Baseline Matrix Capture Diagnostics")
                 .setView(sv)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Clear") { _, _ -> debugLog.clear() }
@@ -565,25 +606,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun computeDynamicArmRadius(): Float {
-        return max(assetRadius + 0.025f, targetCenterY * 0.45f).coerceIn(0.042f, 0.45f)
+    private fun syncDimensionsFromBoxEdges() {
+        assetWidth = (boxUMax - boxUMin).coerceIn(0.03f, 0.90f)
+        assetDepth = (boxVMax - boxVMin).coerceIn(0.03f, 0.90f)
+        if (!hasManualArmOverride) {
+            armHalfX = max(assetWidth * 0.50f + 0.025f, targetCenterY * 0.40f).coerceIn(0.040f, 0.48f)
+            armHalfZ = max(assetDepth * 0.50f + 0.025f, targetCenterY * 0.40f).coerceIn(0.040f, 0.48f)
+        }
     }
 
     private fun applyUpdatedOrbHeight() {
         measuredAssetFullHeight = (targetCenterY * 2.0f).coerceIn(0.02f, 1.10f)
-        if (!hasManualArmOverride) {
-            armRadius = computeDynamicArmRadius()
-        }
+        syncDimensionsFromBoxEdges()
         alignStartTime = null
         lastCountdownBeepSec = 0
         updateScaleLabels()
         requestOverlayRedraw()
     }
 
-    private fun adjustArmRadius(factor: Float) {
+    private fun adjustArmScale(factor: Float) {
         hasManualArmOverride = true
-        armRadius = (armRadius * factor).coerceIn(0.040f, 0.48f)
-        assetRadius = (armRadius - 0.025f).coerceAtLeast(0.015f)
+        armHalfX = (armHalfX * factor).coerceIn(0.040f, 0.48f)
+        armHalfZ = (armHalfZ * factor).coerceIn(0.040f, 0.48f)
+        assetWidth = ((armHalfX - 0.025f) * 2f).coerceIn(0.03f, 0.90f)
+        assetDepth = ((armHalfZ - 0.025f) * 2f).coerceIn(0.03f, 0.90f)
         alignStartTime = null
         lastCountdownBeepSec = 0
         updateScaleLabels()
@@ -591,8 +637,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateScaleLabels() {
-        scaleReadout.text = "ARM: ${formatCm(armRadius)} | H: ${formatCm(targetCenterY)}"
-        valScale.text = "ARM: ${formatCm(armRadius)}"
+        val wStr = formatCm(assetWidth)
+        val dStr = formatCm(assetDepth)
+        scaleReadout.text = "${wStr}×${dStr} | H:${formatCm(targetCenterY)}"
+        valScale.text = if (stage == RigStage.ALIGN_MATRIX) {
+            "MAT: 3cm"
+        } else {
+            "BOX: ${(assetWidth * 100).roundToInt()}×${(assetDepth * 100).roundToInt()}"
+        }
     }
 
     private fun updateChecklistUI() {
@@ -617,37 +669,55 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // EXACT LENS-FOV DUAL-AXIS (WIDTH + HEIGHT) CAPTURE DISTANCE SOLVER
+    // RECTANGULAR LENS-FOV DUAL-AXIS (W, D, H) CAPTURE DISTANCE SOLVER
     // =========================================================================
     private fun computeCaptureDistanceBoundsM(stepIdx: Int): FloatArray {
         val safeStep = stepIdx.coerceIn(0, sequence.lastIndex)
-        val tiltRad = Math.toRadians(abs(sequence[safeStep].targetTilt).toDouble()).toFloat()
-        val cosT = cos(tiltRad)
-        val sinT = sin(tiltRad)
+        val step = sequence[safeStep]
 
         val fx = abs(frameProjMatrix[0]).let { if (it > 0.5f) it.coerceIn(0.8f, 4.0f) else 2.0f }
         val fy = abs(frameProjMatrix[5]).let { if (it > 0.5f) it.coerceIn(0.8f, 4.0f) else 1.45f }
 
-        val halfH = (measuredAssetFullHeight * 0.50f).coerceAtLeast(0.01f)
-        val rAsset = assetRadius.coerceAtLeast(0.015f)
+        val halfW = (assetWidth * 0.50f).coerceAtLeast(0.015f)
+        val halfD = (assetDepth * 0.50f).coerceAtLeast(0.015f)
+        val halfH = (measuredAssetFullHeight * 0.50f).coerceAtLeast(0.010f)
         val activeArmR = getWaypointArmRadius(safeStep)
 
-        val projHalfVert = halfH * cosT + rAsset * sinT
-        val frontOffset = rAsset * cosT + halfH * sinT
+        // Exact visible horizontal half-span, vertical half-span, and front-surface depth per cardinal face
+        val visHalfHoriz: Float
+        val visHalfVert: Float
+        val frontSurfaceOffset: Float
+        when (step.id) {
+            "front", "back" -> {
+                visHalfHoriz = halfW
+                visHalfVert = halfH
+                frontSurfaceOffset = halfD
+            }
+            "right", "left" -> {
+                visHalfHoriz = halfD
+                visHalfVert = halfH
+                frontSurfaceOffset = halfW
+            }
+            else -> { // top overhead
+                visHalfHoriz = halfW
+                visHalfVert = halfD
+                frontSurfaceOffset = halfH
+            }
+        }
 
-        val minDistHoriz = (rAsset * fx) / 0.78f + frontOffset
-        val minDistVert = (projHalfVert * fy) / 0.65f + frontOffset
+        val minDistHoriz = (visHalfHoriz * fx) / 0.78f + frontSurfaceOffset
+        val minDistVert = (visHalfVert * fy) / 0.65f + frontSurfaceOffset
         val minDistArm = activeArmR + 0.055f
 
-        val minOptDistM = max(max(0.09f, minDistArm), max(minDistHoriz, minDistVert)).coerceAtMost(1.80f)
-        val idealDistM = (minOptDistM * 1.18f).coerceAtMost(2.05f)
-        val maxOptDistM = max(minOptDistM + 0.18f, minOptDistM * 1.55f).coerceAtMost(2.40f)
+        val minOptDistM = max(max(0.09f, minDistArm), max(minDistHoriz, minDistVert)).coerceAtMost(1.85f)
+        val idealDistM = (minOptDistM * 1.18f).coerceAtMost(2.10f)
+        val maxOptDistM = max(minOptDistM + 0.18f, minOptDistM * 1.55f).coerceAtMost(2.45f)
 
         return floatArrayOf(minOptDistM, idealDistM, maxOptDistM)
     }
 
     // =========================================================================
-    // ANTI-CAKE-TOP DUAL-RING TABLE-PLANE GROUNDING + ONE-SHOT 3D BOUNDS PROBE
+    // TABLE-PLANE GROUNDING & BASELINE MATRIX OCCUPANCY SCANNER (NO ML)
     // =========================================================================
     private fun followSubsumedPlane(plane: Plane): Plane {
         var p = plane
@@ -767,57 +837,77 @@ class MainActivity : AppCompatActivity() {
         return Pair(null, null)
     }
 
-    private fun extractCentralClusterBounds(samples: List<Pair<Float, Float>>): AssetBoundsProbe? {
-        if (samples.size < 6) return null
-        val sortedByR = samples.sortedBy { it.first }
-
-        if (sortedByR.first().first > 0.14f) return null
-
-        val cluster = mutableListOf<Pair<Float, Float>>()
-        cluster.add(sortedByR[0])
-        val radialGapCutoffM = 0.045f
-
-        for (i in 1 until sortedByR.size) {
-            val prevR = sortedByR[i - 1].first
-            val currR = sortedByR[i].first
-            if (cluster.size >= 6 && (currR - prevR) > radialGapCutoffM) {
-                break
-            }
-            cluster.add(sortedByR[i])
-        }
-
-        if (cluster.size < 6) return null
-
-        val radii = cluster.map { it.first }.sorted()
-        val heights = cluster.map { it.second }.sorted()
-
-        val p90Radius = radii[(radii.size * 0.90f).toInt().coerceAtMost(radii.lastIndex)]
-        val p90Height = heights[(heights.size * 0.90f).toInt().coerceAtMost(heights.lastIndex)]
-
-        return AssetBoundsProbe(
-            radiusM = p90Radius.coerceIn(0.020f, 0.42f),
-            fullHeightM = p90Height.coerceIn(0.018f, 0.85f),
-            detected = true
-        )
+    /**
+     * Converts world point (wx, wz) into baselineAnchor local (u = Right, v = Front) meters.
+     */
+    private fun worldToBaselineUV(wx: Float, wz: Float, basePose: Pose, azimuth: Float): FloatArray {
+        val dx = wx - basePose.tx()
+        val dz = wz - basePose.tz()
+        val c = cos(azimuth)
+        val s = sin(azimuth)
+        val u = dx * c - dz * s
+        val v = dx * s + dz * c
+        return floatArrayOf(u, v)
     }
 
-    private fun measureAssetBoundsAtAnchor(
+    private fun baselineUVToWorld(u: Float, y: Float, v: Float, basePose: Pose, azimuth: Float): FloatArray {
+        val r = rotateByAzimuth(u, 0f, v, azimuth)
+        return floatArrayOf(basePose.tx() + r[0], y, basePose.tz() + r[2])
+    }
+
+    /**
+     * One-shot Baseline Matrix Occupancy Scanner:
+     * Projects ARCore's 16-bit depth points (with sparse point-cloud fallback) into the locked
+     * baseline's (u, v) coordinate matrix, finds the contiguous object cluster touching the
+     * baseline zone, and extracts its exact Left (uMin), Right (uMax), Back (vMin), Front (vMax),
+     * and full height above tableY.
+     */
+    private fun scanMatrixBoundsAtBaseline(
         frame: Frame,
         invVpMatrix: FloatArray,
-        tableY: Float,
-        anchorX: Float,
-        anchorZ: Float
-    ): AssetBoundsProbe {
-        val fallback = AssetBoundsProbe(radiusM = 0.035f, fullHeightM = 0.06f, detected = false)
+        basePose: Pose,
+        tableY: Float
+    ): MatrixScanResult {
+        val fallback = MatrixScanResult(
+            uMin = -0.045f,
+            uMax = 0.045f,
+            vMin = frontLineZ - 0.09f,
+            vMax = frontLineZ,
+            fullHeightM = 0.08f,
+            detected = false
+        )
+
         val sW = sceneView.width.toFloat()
         val sH = sceneView.height.toFloat()
         if (sW <= 0f || sH <= 0f) return fallback
 
-        val cx = sW * 0.5f
-        val cy = sH * 0.5f
-        val minDim = min(sW, sH)
-        val maxSearchRadiusM = 0.48f
+        // Occupancy grid covering 72cm wide x 60cm deep in 1.5cm cells behind the front line
+        val cellSize = 0.015f
+        val gridCols = 48
+        val gridRows = 40
+        val uGridMin = -(gridCols * cellSize) * 0.5f         // -0.36m
+        val uGridMax = (gridCols * cellSize) * 0.5f          // +0.36m
+        val vGridMax = frontLineZ + 0.045f                   // slight tolerance in front of line
+        val vGridMin = vGridMax - (gridRows * cellSize)      // extends ~55cm behind front line
 
+        val samples = mutableListOf<DepthSampleUVH>()
+        val cellCounts = IntArray(gridCols * gridRows)
+
+        fun recordPoint(wx: Float, wy: Float, wz: Float) {
+            val hAbove = wy - tableY
+            if (hAbove !in 0.012f..0.85f) return
+            val uv = worldToBaselineUV(wx, wz, basePose, baselineAzimuth)
+            val u = uv[0]
+            val v = uv[1]
+            if (u < uGridMin || u >= uGridMax || v < vGridMin || v >= vGridMax) return
+            val gx = ((u - uGridMin) / cellSize).toInt().coerceIn(0, gridCols - 1)
+            val gy = ((v - vGridMin) / cellSize).toInt().coerceIn(0, gridRows - 1)
+            val cIdx = gy * gridCols + gx
+            cellCounts[cIdx]++
+            samples.add(DepthSampleUVH(u, v, hAbove, cIdx))
+        }
+
+        // Dense 19x19 screen sample grid (~361 rays, < 2ms)
         var depthImg: Image? = null
         try {
             depthImg = frame.acquireDepthImage16Bits()
@@ -828,17 +918,17 @@ class MainActivity : AppCompatActivity() {
             val rowStride = plane.rowStride
             val pixStride = plane.pixelStride
 
-            val cols = 11
-            val rows = 11
-            val viewPts = FloatArray(cols * rows * 2)
-            val texPts = FloatArray(cols * rows * 2)
+            val nX = 19
+            val nY = 19
+            val viewPts = FloatArray(nX * nY * 2)
+            val texPts = FloatArray(nX * nY * 2)
             var idx = 0
-            for (r in 0 until rows) {
-                val tY = r / (rows - 1f)
-                val sy = (cy + (0.14f - 0.50f * tY) * minDim).coerceIn(8f, sH - 9f)
-                for (c in 0 until cols) {
-                    val tX = (c / (cols - 1f)) * 2f - 1f
-                    val sx = (cx + tX * 0.34f * minDim).coerceIn(8f, sW - 9f)
+            for (ry in 0 until nY) {
+                val fy = 0.14f + 0.74f * (ry / (nY - 1f))
+                val sy = (sH * fy).coerceIn(8f, sH - 9f)
+                for (rx in 0 until nX) {
+                    val fx = 0.08f + 0.84f * (rx / (nX - 1f))
+                    val sx = (sW * fx).coerceIn(8f, sW - 9f)
                     viewPts[idx++] = sx
                     viewPts[idx++] = sy
                 }
@@ -854,8 +944,7 @@ class MainActivity : AppCompatActivity() {
             val camFwdY = -camPose.zAxis[1]
             val camFwdZ = -camPose.zAxis[2]
 
-            val samples = mutableListOf<Pair<Float, Float>>()
-            for (i in 0 until (cols * rows)) {
+            for (i in 0 until (nX * nY)) {
                 val dx = (texPts[i * 2] * dW).toInt().coerceIn(0, dW - 1)
                 val dy = (texPts[i * 2 + 1] * dH).toInt().coerceIn(0, dH - 1)
                 val off = dy * rowStride + dx * pixStride
@@ -874,42 +963,141 @@ class MainActivity : AppCompatActivity() {
                 val wx = ray[0] + rayDist * ray[3]
                 val wy = ray[1] + rayDist * ray[4]
                 val wz = ray[2] + rayDist * ray[5]
-
-                val radialDist = sqrt((wx - anchorX).pow(2) + (wz - anchorZ).pow(2))
-                val hAbove = wy - tableY
-                if (radialDist <= maxSearchRadiusM && hAbove in 0.012f..0.85f) {
-                    samples.add(Pair(radialDist, hAbove))
-                }
+                recordPoint(wx, wy, wz)
             }
-
-            val depthBounds = extractCentralClusterBounds(samples)
-            if (depthBounds != null) return depthBounds
         } catch (_: Throwable) {
         } finally {
             try { depthImg?.close() } catch (_: Exception) {}
         }
 
-        try {
-            val pc = frame.acquirePointCloud()
-            val pBuf = pc.points
-            val pCount = pBuf.remaining() / 4
-            val pcSamples = mutableListOf<Pair<Float, Float>>()
-            for (p in 0 until pCount) {
-                if (pBuf.get(p * 4 + 3) < 0.20f) continue
-                val px = pBuf.get(p * 4) - anchorX
-                val py = pBuf.get(p * 4 + 1) - tableY
-                val pz = pBuf.get(p * 4 + 2) - anchorZ
-                val rDist = sqrt(px * px + pz * pz)
-                if (py in 0.012f..0.80f && rDist <= maxSearchRadiusM) {
-                    pcSamples.add(Pair(rDist, py))
+        // Sparse point-cloud fallback if 16-bit depth yielded too few samples
+        if (samples.size < 8) {
+            try {
+                val pc = frame.acquirePointCloud()
+                val pBuf = pc.points
+                val pCount = pBuf.remaining() / 4
+                for (p in 0 until pCount) {
+                    if (pBuf.get(p * 4 + 3) < 0.20f) continue
+                    recordPoint(pBuf.get(p * 4), pBuf.get(p * 4 + 1), pBuf.get(p * 4 + 2))
+                }
+                pc.close()
+            } catch (_: Exception) {}
+        }
+
+        if (samples.size < 6) return fallback
+
+        // 8-connected components in the (u, v) matrix to isolate the asset from surrounding table clutter
+        val totalCells = gridCols * gridRows
+        val compId = IntArray(totalCells) { -1 }
+        val compCellsList = mutableListOf<List<Int>>()
+        val queue = ArrayDeque<Int>()
+        var nextComp = 0
+
+        for (cell in 0 until totalCells) {
+            if (cellCounts[cell] == 0 || compId[cell] != -1) continue
+            val cells = mutableListOf<Int>()
+            queue.add(cell)
+            compId[cell] = nextComp
+
+            while (!queue.isEmpty()) {
+                val curr = queue.removeFirst()
+                cells.add(curr)
+                val cx = curr % gridCols
+                val cy = curr / gridCols
+                // 2-cell bridge (3cm) bridges narrow specular gaps on glossy surfaces without grabbing distant clutter
+                for (ny in max(0, cy - 2)..min(gridRows - 1, cy + 2)) {
+                    for (nx in max(0, cx - 2)..min(gridCols - 1, cx + 2)) {
+                        val nIdx = ny * gridCols + nx
+                        if (cellCounts[nIdx] > 0 && compId[nIdx] == -1) {
+                            compId[nIdx] = nextComp
+                            queue.add(nIdx)
+                        }
+                    }
                 }
             }
-            pc.close()
-            val pcBounds = extractCentralClusterBounds(pcSamples)
-            if (pcBounds != null) return pcBounds
-        } catch (_: Exception) {}
+            compCellsList.add(cells)
+            nextComp++
+        }
 
-        return fallback
+        // Choose the valid cluster closest to the central baseline target zone (u = 0, v = frontLineZ - 0.08m)
+        val targetV = frontLineZ - 0.08f
+        var bestComp = -1
+        var bestScore = Float.MAX_VALUE
+
+        for (cid in compCellsList.indices) {
+            val cells = compCellsList[cid]
+            var ptCount = 0
+            var sumU = 0f
+            var sumV = 0f
+            for (c in cells) {
+                val w = cellCounts[c]
+                ptCount += w
+                val gx = c % gridCols
+                val gy = c / gridCols
+                sumU += (uGridMin + (gx + 0.5f) * cellSize) * w
+                sumV += (vGridMin + (gy + 0.5f) * cellSize) * w
+            }
+            if (ptCount < 5) continue
+            val meanU = sumU / ptCount
+            val meanV = sumV / ptCount
+            val distToZone = hypot(meanU, meanV - targetV)
+            if (distToZone > 0.28f) continue
+            if (distToZone < bestScore) {
+                bestScore = distToZone
+                bestComp = cid
+            }
+        }
+
+        if (bestComp == -1) return fallback
+
+        val winU = mutableListOf<Float>()
+        val winV = mutableListOf<Float>()
+        val winH = mutableListOf<Float>()
+        for (s in samples) {
+            if (compId[s.cellIdx] == bestComp) {
+                winU.add(s.u)
+                winV.add(s.v)
+                winH.add(s.h)
+            }
+        }
+        if (winU.size < 5) return fallback
+
+        winU.sort()
+        winV.sort()
+        winH.sort()
+
+        val trimLow = if (winU.size >= 18) (winU.size * 0.04f).toInt() else 0
+        val trimHigh = if (winU.size >= 18) (winU.size * 0.96f).toInt().coerceAtMost(winU.lastIndex) else winU.lastIndex
+
+        var uMin = winU[trimLow]
+        var uMax = winU[trimHigh]
+        var vMin = winV[trimLow]
+        var vMax = winV[trimHigh]
+        val fullH = winH[(winH.size * 0.90f).toInt().coerceAtMost(winH.lastIndex)].coerceIn(0.018f, 0.85f)
+
+        // If the object's front edge is parked close to the green FRONT LINE (within 2.5cm), snap cleanly to it
+        if (abs(vMax - frontLineZ) <= 0.025f) {
+            vMax = frontLineZ
+        }
+
+        // Enforce sensible minimum 3cm footprint so razor-thin items remain easy to see & nudge
+        if (uMax - uMin < 0.03f) {
+            val mid = (uMin + uMax) * 0.5f
+            uMin = mid - 0.015f
+            uMax = mid + 0.015f
+        }
+        if (vMax - vMin < 0.03f) {
+            vMin = vMax - 0.03f
+        }
+
+        return MatrixScanResult(
+            uMin = uMin,
+            uMax = uMax,
+            vMin = vMin,
+            vMax = vMax,
+            fullHeightM = fullH,
+            detected = true
+        )
     }
 
     private fun createStabilizedTableAnchor(x: Float, y: Float, z: Float): Anchor? {
@@ -966,7 +1154,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // PHASE 1: AUTO-DROP HORIZONTAL BASELINE RIGHT AFTER TABLE SCAN
+    // STAGE 1: AUTO-DROP HORIZONTAL BASELINE + ADJACENT LINE MATRIX
     // =========================================================================
     private fun lockInitialBaseline(frame: Frame, tablePlane: Plane, tablePose: Pose) {
         val tableY = tablePlane.centerPose.ty()
@@ -982,19 +1170,22 @@ class MainActivity : AppCompatActivity() {
         baselineAzimuth = atan2(dx, dz)
         initialAzimuth = baselineAzimuth
         isBaselinePlaced = true
+        stage = RigStage.ALIGN_MATRIX
 
         actionButton.text = "DROP ASSET POINTER"
+        resetLineBtn.text = "↺ RE-SET LINE"
         resetLineBtn.visibility = View.VISIBLE
+        updateScaleLabels()
 
         val yawDeg = Math.toDegrees(baselineAzimuth.toDouble()).roundToInt()
-        logDebug("✓ Alignment Baseline Auto-Dropped | Facing Yaw: ${yawDeg}°")
+        logDebug("✓ Baseline + 3cm Matrix Auto-Dropped | Facing Yaw: ${yawDeg}°")
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 80)
         } catch (_: Exception) {}
     }
 
     private fun reDropBaselineNow() {
-        if (isPointerPlaced) return
+        if (stage != RigStage.ALIGN_MATRIX) return
         try { baselineAnchor?.detach() } catch (_: Exception) {}
         baselineAnchor = null
         hasStableAnchor = false
@@ -1005,7 +1196,7 @@ class MainActivity : AppCompatActivity() {
             val (plane, pose) = resolveStrictTableSurface(frame)
             if (plane != null && pose != null) {
                 lockInitialBaseline(frame, plane, pose)
-                Toast.makeText(this, "Baseline re-aligned to your current facing direction", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Baseline matrix re-aligned to your facing direction", Toast.LENGTH_SHORT).show()
                 requestOverlayRedraw()
                 return
             }
@@ -1016,39 +1207,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // PHASE 1 -> PHASE 2: DROP POINTER (INHERITS LOCKED BASELINE ORIENTATION)
+    // STAGE 1 -> STAGE 2: SCAN MATRIX ENDS & AUTO-PLACE CENTER POINTER
     // =========================================================================
-    private fun placeCenterPointer() {
+    private fun scanMatrixAndDropPointer() {
         val frame = lastFrame ?: return
-        val (tablePlane, tablePose) = resolveStrictTableSurface(frame)
-
-        if (tablePlane == null || tablePose == null) {
-            Toast.makeText(this, "Move phone slightly so the table surface locks first", Toast.LENGTH_SHORT).show()
+        val bAnchor = baselineAnchor
+        if (!isBaselinePlaced || bAnchor == null || bAnchor.trackingState != TrackingState.TRACKING) {
+            Toast.makeText(this, "Wait for the tabletop baseline matrix to lock first", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val tableY = tablePlane.centerPose.ty()
-        val anchor = createStabilizedTableAnchor(tablePose.tx(), tableY, tablePose.tz())
-        if (anchor == null) {
-            Toast.makeText(this, "Table anchor not ready — move slightly", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // Preserve the exact tabletop baseline orientation the user aligned the asset against
-        val lockedAzimuth = if (isBaselinePlaced) {
-            baselineAzimuth
-        } else {
-            val cp = frame.camera.pose
-            atan2(cp.tx() - anchor.pose.tx(), cp.tz() - anchor.pose.tz())
-        }
-        initialAzimuth = lockedAzimuth
-
-        try { baselineAnchor?.detach() } catch (_: Exception) {}
-        baselineAnchor = null
-
-        centerAnchor?.detach()
-        centerAnchor = anchor
-        resetAnchorDamper(anchor.pose)
+        val tableY = getActiveRootPlane()?.centerPose?.ty() ?: bAnchor.pose.ty()
+        val basePose = Pose(
+            floatArrayOf(bAnchor.pose.tx(), tableY, bAnchor.pose.tz()),
+            floatArrayOf(0f, 0f, 0f, 1f)
+        )
 
         val vMat = FloatArray(16)
         val pMat = FloatArray(16)
@@ -1059,40 +1232,98 @@ class MainActivity : AppCompatActivity() {
         System.arraycopy(pMat, 0, frameProjMatrix, 0, 16)
         Matrix.multiplyMM(vpMat, 0, pMat, 0, vMat, 0)
 
-        var probe = AssetBoundsProbe(radiusM = 0.035f, fullHeightM = targetCenterY * 2f, detected = false)
-        if (Matrix.invertM(invVpMat, 0, vpMat, 0)) {
-            probe = measureAssetBoundsAtAnchor(
-                frame = frame,
-                invVpMatrix = invVpMat,
-                tableY = tableY,
-                anchorX = anchor.pose.tx(),
-                anchorZ = anchor.pose.tz()
-            )
-        }
-
-        hasManualArmOverride = false
-        if (probe.detected) {
-            assetRadius = probe.radiusM
-            measuredAssetFullHeight = probe.fullHeightM
-            targetCenterY = (measuredAssetFullHeight * 0.50f).coerceIn(0.012f, 0.45f)
-            armRadius = computeDynamicArmRadius()
+        val scan = if (Matrix.invertM(invVpMat, 0, vpMat, 0)) {
+            scanMatrixBoundsAtBaseline(frame, invVpMat, basePose, tableY)
         } else {
-            assetRadius = 0.035f
-            measuredAssetFullHeight = (targetCenterY * 2.0f).coerceIn(0.03f, 1.10f)
-            armRadius = computeDynamicArmRadius()
+            MatrixScanResult(-0.045f, 0.045f, frontLineZ - 0.09f, frontLineZ, 0.08f, false)
         }
 
-        isPointerPlaced = true
+        boxUMin = scan.uMin
+        boxUMax = scan.uMax
+        boxVMin = scan.vMin
+        boxVMax = scan.vMax
+        measuredAssetFullHeight = scan.fullHeightM
+        targetCenterY = (measuredAssetFullHeight * 0.50f).coerceIn(0.012f, 0.45f)
+        hasManualArmOverride = false
+        syncDimensionsFromBoxEdges()
+
+        stage = RigStage.VERIFY_BOUNDS
+        actionButton.text = "LOCK & START CAPTURE"
+        resetLineBtn.text = "↺ RE-SCAN"
+        resetLineBtn.visibility = View.VISIBLE
+        updateScaleLabels()
+        requestOverlayRedraw()
+
+        val tag = if (scan.detected) "Auto-Matrix" else "Glass/Fallback"
+        logDebug(
+            "✓ Matrix Ends Found [$tag] | W:${formatCm(assetWidth)} × D:${formatCm(assetDepth)} × H:${formatCm(measuredAssetFullHeight)} " +
+                "| Center UV:(${formatCm((boxUMin + boxUMax) * 0.5f)}, ${formatCm((boxVMin + boxVMax) * 0.5f)})"
+        )
+        Toast.makeText(
+            this,
+            if (scan.detected) {
+                "Auto-centered (${formatCm(assetWidth)}×${formatCm(assetDepth)}). Drag L/R/F/B to trim or tap Lock."
+            } else {
+                "Glass/thin fallback — drag L/R/F/B edges to kiss asset, then tap Lock."
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+
+        try {
+            toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+        } catch (_: Exception) {}
+    }
+
+    // =========================================================================
+    // STAGE 2 -> STAGE 3: PROMOTE COMPUTED CENTER TO LOCKED 5-SHOT CAPTURE RIG
+    // =========================================================================
+    private fun confirmPointerAndStartCapture() {
+        val frame = lastFrame ?: return
+        val bAnchor = baselineAnchor
+        if (bAnchor == null || bAnchor.trackingState != TrackingState.TRACKING) {
+            Toast.makeText(this, "Table anchor lost — tap ↺ RE-SCAN", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val tableY = getActiveRootPlane()?.centerPose?.ty() ?: bAnchor.pose.ty()
+        val uCenter = (boxUMin + boxUMax) * 0.5f
+        val vCenter = (boxVMin + boxVMax) * 0.5f
+        val centerWorld = baselineUVToWorld(uCenter, tableY, vCenter, bAnchor.pose, baselineAzimuth)
+
+        val anchor = createStabilizedTableAnchor(centerWorld[0], tableY, centerWorld[2])
+        if (anchor == null) {
+            Toast.makeText(this, "Table anchor not ready — move slightly", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        initialAzimuth = baselineAzimuth
+        syncDimensionsFromBoxEdges()
+
+        try { baselineAnchor?.detach() } catch (_: Exception) {}
+        baselineAnchor = null
+
+        centerAnchor?.detach()
+        centerAnchor = anchor
+        resetAnchorDamper(anchor.pose)
+
+        stage = RigStage.CAPTURE
         alignStartTime = null
         lastCountdownBeepSec = 0
         lastHudCountdownSec = 0
 
-        val camPose = frame.camera.pose
+        val vMat = FloatArray(16)
+        val pMat = FloatArray(16)
+        val vpMat = FloatArray(16)
+        frame.camera.getViewMatrix(vMat, 0)
+        frame.camera.getProjectionMatrix(pMat, 0, 0.03f, 50.0f)
+        System.arraycopy(pMat, 0, frameProjMatrix, 0, 16)
+        Matrix.multiplyMM(vpMat, 0, pMat, 0, vMat, 0)
+
         val displayPose = frame.camera.displayOrientedPose
-        overlayView.updateLockedSnapshot(
+        overlayView.updateCaptureSnapshot(
             vpMat = vpMat,
             anchorPose = anchor.pose,
-            camPose = camPose,
+            camPose = frame.camera.pose,
             dwellProgress = 0f,
             countdownSec = 0,
             upDotX = displayPose.xAxis[1],
@@ -1112,24 +1343,18 @@ class MainActivity : AppCompatActivity() {
         requestOverlayRedraw()
 
         val distBounds = computeCaptureDistanceBoundsM(currentStepIdx)
-        val modeTag = if (probe.detected) "Auto-Depth" else "Compact-Fallback"
         logDebug(
-            "✓ Pointer Dropped [$modeTag] | Asset ~${formatCm(assetRadius * 2f)}×${formatCm(measuredAssetFullHeight)} " +
-                "| Arm:${formatCm(armRadius)} | Orb H:${formatCm(targetCenterY)} | MinDist:${formatCm(distBounds[0])} " +
-                "| Locked Baseline Yaw:${Math.toDegrees(initialAzimuth.toDouble()).roundToInt()}°"
+            "✓ Capture Rig Locked | Box:${formatCm(assetWidth)}×${formatCm(assetDepth)}×${formatCm(measuredAssetFullHeight)} " +
+                "| Arms:(${formatCm(armHalfX)}, ${formatCm(armHalfZ)}) | MinDist:${formatCm(distBounds[0])} " +
+                "| Baseline Yaw:${Math.toDegrees(initialAzimuth.toDouble()).roundToInt()}°"
         )
-        Toast.makeText(
-            this,
-            "Locked to baseline · H: ${formatCm(targetCenterY)} · Min: ${formatCm(distBounds[0])}",
-            Toast.LENGTH_SHORT
-        ).show()
 
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 140)
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
     }
 
-    private fun resetPointerPlacement() {
+    private fun resetToBaselineStage() {
         try { centerAnchor?.detach() } catch (_: Exception) {}
         centerAnchor = null
         try { baselineAnchor?.detach() } catch (_: Exception) {}
@@ -1137,7 +1362,7 @@ class MainActivity : AppCompatActivity() {
         hasStableAnchor = false
         hasManualArmOverride = false
         isBaselinePlaced = false
-        isPointerPlaced = false
+        stage = RigStage.ALIGN_MATRIX
         alignStartTime = null
         lastCountdownBeepSec = 0
         lastHudCountdownSec = 0
@@ -1145,11 +1370,13 @@ class MainActivity : AppCompatActivity() {
 
         actionButton.text = "SCANNING TABLE..."
         actionButton.visibility = View.VISIBLE
+        resetLineBtn.text = "↺ RE-SET LINE"
         resetLineBtn.visibility = View.GONE
         scaleBar.visibility = View.GONE
         forceSnapBtn.visibility = View.GONE
+        updateScaleLabels()
         requestOverlayRedraw()
-        Toast.makeText(this, "Face the asset front to auto-drop a fresh baseline", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Face the asset front to auto-drop a fresh baseline matrix", Toast.LENGTH_SHORT).show()
     }
 
     // =========================================================================
@@ -1183,10 +1410,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getWaypointArmRadius(stepIdx: Int): Float {
-        return if (sequence[stepIdx].id == "top") {
-            max(armRadius, (measuredAssetFullHeight * 0.50f) + 0.025f).coerceIn(0.042f, 0.60f)
-        } else {
-            armRadius
+        return when (sequence[stepIdx].id) {
+            "front", "back" -> armHalfZ
+            "right", "left" -> armHalfX
+            else -> max(max(armHalfX, armHalfZ), (measuredAssetFullHeight * 0.50f) + 0.025f).coerceIn(0.042f, 0.60f)
         }
     }
 
@@ -1250,59 +1477,80 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         val shouldUpdateHud = (now - lastHudUpdateMs) >= 100L
 
-        if (!isPointerPlaced) {
+        // ---------------------------------------------------------------------
+        // STAGE 1 & STAGE 2: BASELINE MATRIX ALIGNMENT & LIVE EDGE VERIFICATION
+        // ---------------------------------------------------------------------
+        if (stage != RigStage.CAPTURE) {
             val (tablePlane, tablePose) = resolveStrictTableSurface(frame)
 
-            // Auto-drop the horizontal baseline the instant the table surface scan locks
-            if (!isBaselinePlaced && tablePlane != null && tablePose != null) {
-                lockInitialBaseline(frame, tablePlane, tablePose)
-            } else if (isBaselinePlaced) {
-                val bAnchor = baselineAnchor
-                if (bAnchor == null || bAnchor.trackingState == TrackingState.STOPPED) {
-                    isBaselinePlaced = false
-                    baselineAnchor = null
-                    hasStableAnchor = false
-                    resetLineBtn.visibility = View.GONE
-                    actionButton.text = "SCANNING TABLE..."
+            if (stage == RigStage.ALIGN_MATRIX) {
+                if (!isBaselinePlaced && tablePlane != null && tablePose != null) {
+                    lockInitialBaseline(frame, tablePlane, tablePose)
+                } else if (isBaselinePlaced) {
+                    val bAnchor = baselineAnchor
+                    if (bAnchor == null || bAnchor.trackingState == TrackingState.STOPPED) {
+                        isBaselinePlaced = false
+                        baselineAnchor = null
+                        hasStableAnchor = false
+                        resetLineBtn.visibility = View.GONE
+                        actionButton.text = "SCANNING TABLE..."
+                    }
                 }
             }
 
             val stableBaselinePose = baselineAnchor?.let { a ->
                 if (a.trackingState == TrackingState.TRACKING) {
                     val p = getStabilizedAnchorPose(a.pose)
-                    val tableY = tablePlane?.centerPose?.ty() ?: p.ty()
+                    val tableY = tablePlane?.centerPose?.ty() ?: getActiveRootPlane()?.centerPose?.ty() ?: p.ty()
                     Pose(floatArrayOf(p.tx(), tableY, p.tz()), floatArrayOf(0f, 0f, 0f, 1f))
                 } else {
                     null
                 }
             }
 
-            overlayView.updatePreLockSnapshot(frameVpMatrix, tablePose, stableBaselinePose)
+            overlayView.updateBaselineSnapshot(frameVpMatrix, stableBaselinePose)
             requestOverlayRedraw()
 
             if (shouldUpdateHud) {
                 lastHudUpdateMs = now
-                if (isBaselinePlaced && tablePlane != null && tablePose != null) {
-                    val cp = camera.pose
-                    val dCm = (sqrt(
-                        (cp.tx() - tablePose.tx()).pow(2) +
-                            (cp.ty() - tablePose.ty()).pow(2) +
-                            (cp.tz() - tablePose.tz()).pow(2)
-                    ) * 100f).roundToInt()
-                    setTextIfChanged(valDist, "DIST: ${dCm}cm")
-                    setTextIfChanged(valAlign, "LINE LOCKED")
-                    setTextIfChanged(distIndicator, "═ SQUARE ASSET FRONT TO GREEN LINE", Color.parseColor("#3FB950"))
-                    setTextIfChanged(normalIndicator, "THEN AIM DOT AT ASSET BASE & TAP DROP", Color.parseColor("#58A6FF"))
-                    setTextIfChanged(centerIndicator, "TAP ↺ RE-SET LINE TO CHANGE FACING ANGLE", Color.parseColor("#8B949E"))
+                if (stage == RigStage.ALIGN_MATRIX) {
+                    if (isBaselinePlaced && stableBaselinePose != null) {
+                        val cp = camera.pose
+                        val dCm = (sqrt(
+                            (cp.tx() - stableBaselinePose.tx()).pow(2) +
+                                (cp.ty() - stableBaselinePose.ty()).pow(2) +
+                                (cp.tz() - stableBaselinePose.tz()).pow(2)
+                        ) * 100f).roundToInt()
+                        setTextIfChanged(valDist, "DIST: ${dCm}cm")
+                        setTextIfChanged(valAlign, "MAT LOCKED")
+                        setTextIfChanged(distIndicator, "═ SQUARE ASSET FRONT TO GREEN LINE", Color.parseColor("#3FB950"))
+                        setTextIfChanged(normalIndicator, "TILT ~35° & TAP DROP TO AUTO-CENTER", Color.parseColor("#58A6FF"))
+                        setTextIfChanged(centerIndicator, "TAP ↺ RE-SET LINE TO MOVE MATRIX", Color.parseColor("#8B949E"))
+                    } else {
+                        setTextIfChanged(distIndicator, "SCANNING FOR TABLE SURFACE...", Color.parseColor("#E3B341"))
+                        setTextIfChanged(normalIndicator, "FACE ASSET FRONT WHILE TABLE LOCKS", Color.parseColor("#8B949E"))
+                        setTextIfChanged(centerIndicator, "BASELINE MATRIX DROPS AUTOMATICALLY", Color.parseColor("#8B949E"))
+                    }
                 } else {
-                    setTextIfChanged(distIndicator, "SCANNING FOR TABLE SURFACE...", Color.parseColor("#E3B341"))
-                    setTextIfChanged(normalIndicator, "FACE ASSET FRONT WHILE TABLE LOCKS", Color.parseColor("#8B949E"))
-                    setTextIfChanged(centerIndicator, "BASELINE DROPS AUTOMATICALLY ON LOCK", Color.parseColor("#8B949E"))
+                    // STAGE 2: VERIFY_BOUNDS
+                    val minDistCm = (computeCaptureDistanceBoundsM(0)[0] * 100f).roundToInt()
+                    setTextIfChanged(valDist, "MIN: ${minDistCm}cm")
+                    setTextIfChanged(valAlign, "H: ${formatCm(targetCenterY)}")
+                    setTextIfChanged(
+                        distIndicator,
+                        "✓ CENTERED: ${formatCm(assetWidth)} × ${formatCm(assetDepth)} × ${formatCm(measuredAssetFullHeight)}",
+                        Color.parseColor("#3FB950")
+                    )
+                    setTextIfChanged(normalIndicator, "DRAG L/R/F/B HANDLES TO TRIM EDGES", Color.parseColor("#58A6FF"))
+                    setTextIfChanged(centerIndicator, "TAP LOCK TO START · LONG-PRESS ↺ TO RESET", Color.parseColor("#8B949E"))
                 }
             }
             return
         }
 
+        // ---------------------------------------------------------------------
+        // STAGE 3: LOCKED 5-SHOT CARDINAL CAPTURE
+        // ---------------------------------------------------------------------
         val anchor = centerAnchor ?: return
         if (anchor.trackingState != TrackingState.TRACKING) return
 
@@ -1313,7 +1561,7 @@ class MainActivity : AppCompatActivity() {
         val upDotY = displayPose.yAxis[1]
 
         if (currentStepIdx >= sequence.size) {
-            overlayView.updateLockedSnapshot(frameVpMatrix, stablePose, camPose, 0f, 0, upDotX, upDotY, true)
+            overlayView.updateCaptureSnapshot(frameVpMatrix, stablePose, camPose, 0f, 0, upDotX, upDotY, true)
             requestOverlayRedraw()
             return
         }
@@ -1352,10 +1600,8 @@ class MainActivity : AppCompatActivity() {
             ).coerceIn(-1.0f, 1.0f)
         val centAngleErr = Math.toDegrees(acos(dotCenter.toDouble())).toFloat()
 
-        // Horizon roll angle relative to gravity (enforced on the 4 horizontal cardinal sides)
         val rollDeg = Math.toDegrees(asin(upDotX.coerceIn(-1.0f, 1.0f).toDouble())).toFloat()
 
-        // Exact Lens-FOV dual-axis (height + width) capture distance bounds
         val distBounds = computeCaptureDistanceBoundsM(currentStepIdx)
         val minOptDistCm = distBounds[0] * 100f
         val idealDistCm = distBounds[1] * 100f
@@ -1364,7 +1610,6 @@ class MainActivity : AppCompatActivity() {
         val idealHighCm = (idealDistCm * 1.15f).roundToInt().coerceAtLeast(idealLowCm + 8)
         val isDistanceOptimal = distCm in minOptDistCm..maxOptDistCm
 
-        // Hold hysteresis while the 3-second countdown is active prevents minor tremors resetting it
         val isHolding = alignStartTime != null
         val angleTol = if (isHolding) 14.0f else 11.0f
         val rollTol = if (isHolding) 5.5f else 4.0f
@@ -1414,7 +1659,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        overlayView.updateLockedSnapshot(
+        overlayView.updateCaptureSnapshot(
             vpMat = frameVpMatrix,
             anchorPose = stablePose,
             camPose = camPose,
@@ -1539,8 +1784,9 @@ class MainActivity : AppCompatActivity() {
             val total = capturedThumbnails.size
             var uploaded = 0
 
-            val estWidth = (assetRadius * 2.0f).coerceIn(0.03f, 0.90f)
-            val estHeight = measuredAssetFullHeight.coerceIn(0.02f, 1.10f)
+            val uploadW = assetWidth.coerceIn(0.03f, 0.90f)
+            val uploadH = measuredAssetFullHeight.coerceIn(0.02f, 1.10f)
+            val uploadD = assetDepth.coerceIn(0.03f, 0.90f)
 
             for (entry in capturedThumbnails.entries.sortedBy { it.key }) {
                 val idx = entry.key
@@ -1555,9 +1801,9 @@ class MainActivity : AppCompatActivity() {
                     put("target_id", step.id)
                     put("b64", b64)
                     put("dimensions", JSONObject().apply {
-                        put("w", estWidth)
-                        put("h", estHeight)
-                        put("d", estWidth)
+                        put("w", uploadW)
+                        put("h", uploadH)
+                        put("d", uploadD)
                     })
                 }
 
@@ -1601,8 +1847,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 60 FPS TABLETOP ALIGNMENT BASELINE, 5-SHOT CARDINAL POINTERS & ROLL HUD
+    // 60 FPS BASELINE MATRIX, LIVE EDGE-TRIM HANDLES & 5-SHOT CARDINAL OVERLAY
     // =========================================================================
+    private enum class EdgeHandle { NONE, LEFT, RIGHT, FRONT, BACK, HEIGHT }
+
     inner class OrbitalPointerOverlayView(context: Context) : View(context) {
 
         var isAligned = false
@@ -1610,14 +1858,23 @@ class MainActivity : AppCompatActivity() {
         var isPinchingArms = false
 
         private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private val edgeHitRadiusPx = 68f * resources.displayMetrics.density
+        private var activeEdgeDrag = EdgeHandle.NONE
         private var dragStartY = 0f
         private var dragStartHeight = 0f
+
+        // Cached screen coordinates of the 4 edge trim handles in Stage 2 (VERIFY_BOUNDS)
+        private var handleLeftPt: PointF? = null
+        private var handleRightPt: PointF? = null
+        private var handleFrontPt: PointF? = null
+        private var handleBackPt: PointF? = null
+        private var handleOrbPt: PointF? = null
 
         private val scaleDetector = ScaleGestureDetector(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    if (!isPointerPlaced) return false
+                    if (stage != RigStage.CAPTURE) return false
                     isPinchingArms = true
                     isDraggingHeight = false
                     hasManualArmOverride = true
@@ -1627,12 +1884,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    if (!isPointerPlaced) return false
+                    if (stage != RigStage.CAPTURE) return false
                     val sf = detector.scaleFactor.coerceIn(0.85f, 1.18f)
-                    armRadius = (armRadius * sf).coerceIn(0.040f, 0.48f)
-                    assetRadius = (armRadius - 0.025f).coerceAtLeast(0.015f)
-                    updateScaleLabels()
-                    invalidate()
+                    adjustArmScale(sf)
                     return true
                 }
 
@@ -1645,9 +1899,10 @@ class MainActivity : AppCompatActivity() {
 
         private var hasSnapshot = false
         private val vpMatrix = FloatArray(16)
+        private val invVpMatrix = FloatArray(16)
+        private var hasInvVp = false
         private var snapAnchorPose: Pose? = null
         private var snapCamPose: Pose? = null
-        private var snapHitPose: Pose? = null
         private var snapBaselinePose: Pose? = null
         private var snapDwellProgress = 0f
         private var snapCountdownSec = 0
@@ -1665,10 +1920,12 @@ class MainActivity : AppCompatActivity() {
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (fullPreviewLayout.visibility == View.VISIBLE) return false
 
-            scaleDetector.onTouchEvent(event)
-            if (scaleDetector.isInProgress || event.pointerCount > 1) {
-                isDraggingHeight = false
-                return true
+            if (stage == RigStage.CAPTURE) {
+                scaleDetector.onTouchEvent(event)
+                if (scaleDetector.isInProgress || event.pointerCount > 1) {
+                    isDraggingHeight = false
+                    return true
+                }
             }
 
             when (event.actionMasked) {
@@ -1676,29 +1933,90 @@ class MainActivity : AppCompatActivity() {
                     dragStartY = event.y
                     dragStartHeight = targetCenterY
                     isDraggingHeight = false
+                    activeEdgeDrag = EdgeHandle.NONE
+
+                    if (stage == RigStage.VERIFY_BOUNDS) {
+                        var bestHandle = EdgeHandle.NONE
+                        var bestDist = edgeHitRadiusPx
+
+                        fun checkHandle(h: EdgeHandle, pt: PointF?) {
+                            if (pt == null) return
+                            val d = hypot(event.x - pt.x, event.y - pt.y)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestHandle = h
+                            }
+                        }
+
+                        checkHandle(EdgeHandle.LEFT, handleLeftPt)
+                        checkHandle(EdgeHandle.RIGHT, handleRightPt)
+                        checkHandle(EdgeHandle.FRONT, handleFrontPt)
+                        checkHandle(EdgeHandle.BACK, handleBackPt)
+                        checkHandle(EdgeHandle.HEIGHT, handleOrbPt)
+
+                        activeEdgeDrag = bestHandle
+                        if (bestHandle == EdgeHandle.HEIGHT) {
+                            isDraggingHeight = true
+                        }
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (isPinchingArms) return true
-                    val dy = dragStartY - event.y
-                    if (!isDraggingHeight && abs(dy) > touchSlopPx) {
-                        isDraggingHeight = true
-                        alignStartTime = null
-                        lastCountdownBeepSec = 0
+
+                    // Stage 2: Direct tabletop ray-plane sliding of Left / Right / Front / Back boundaries
+                    if (stage == RigStage.VERIFY_BOUNDS &&
+                        activeEdgeDrag != EdgeHandle.NONE &&
+                        activeEdgeDrag != EdgeHandle.HEIGHT
+                    ) {
+                        val bp = snapBaselinePose
+                        if (bp != null && hasInvVp && width > 0 && height > 0) {
+                            val pt3d = intersectScreenRayWithHorizontalPlane(
+                                event.x, event.y, width.toFloat(), height.toFloat(), invVpMatrix, bp.ty()
+                            )
+                            if (pt3d != null) {
+                                val uv = worldToBaselineUV(pt3d[0], pt3d[2], bp, baselineAzimuth)
+                                val minSpan = 0.03f
+                                when (activeEdgeDrag) {
+                                    EdgeHandle.LEFT -> boxUMin = uv[0].coerceIn(-0.48f, boxUMax - minSpan)
+                                    EdgeHandle.RIGHT -> boxUMax = uv[0].coerceIn(boxUMin + minSpan, 0.48f)
+                                    EdgeHandle.FRONT -> boxVMax = uv[1].coerceIn(boxVMin + minSpan, frontLineZ + 0.16f)
+                                    EdgeHandle.BACK -> boxVMin = uv[1].coerceIn(frontLineZ - 0.65f, boxVMax - minSpan)
+                                    else -> {}
+                                }
+                                hasManualArmOverride = false
+                                syncDimensionsFromBoxEdges()
+                                updateScaleLabels()
+                                invalidate()
+                            }
+                        }
+                        return true
                     }
-                    if (isDraggingHeight && height > 0) {
-                        val spanMeters = (armRadius * 2.5f).coerceIn(0.18f, 0.65f)
-                        val deltaMeters = (dy / (height * 0.65f)) * spanMeters
-                        val rawH = (dragStartHeight + deltaMeters).coerceIn(0.010f, 0.55f)
-                        targetCenterY = (rawH * 200f).roundToInt() / 200f
-                        applyUpdatedOrbHeight()
+
+                    // Height drag (available in Stage 2 on orb/open area and in Stage 3 anywhere)
+                    if (stage == RigStage.VERIFY_BOUNDS || stage == RigStage.CAPTURE) {
+                        val dy = dragStartY - event.y
+                        if (!isDraggingHeight && abs(dy) > touchSlopPx) {
+                            isDraggingHeight = true
+                            activeEdgeDrag = EdgeHandle.HEIGHT
+                            alignStartTime = null
+                            lastCountdownBeepSec = 0
+                        }
+                        if (isDraggingHeight && height > 0) {
+                            val spanMeters = (max(armHalfX, armHalfZ) * 2.5f).coerceIn(0.18f, 0.65f)
+                            val deltaMeters = (dy / (height * 0.65f)) * spanMeters
+                            val rawH = (dragStartHeight + deltaMeters).coerceIn(0.010f, 0.55f)
+                            targetCenterY = (rawH * 200f).roundToInt() / 200f
+                            applyUpdatedOrbHeight()
+                        }
                     }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (isDraggingHeight || isPinchingArms) {
+                    if (isDraggingHeight || isPinchingArms || activeEdgeDrag != EdgeHandle.NONE) {
                         isDraggingHeight = false
                         isPinchingArms = false
+                        activeEdgeDrag = EdgeHandle.NONE
                         invalidate()
                     }
                     return true
@@ -1707,14 +2025,14 @@ class MainActivity : AppCompatActivity() {
             return super.onTouchEvent(event)
         }
 
-        fun updatePreLockSnapshot(vpMat: FloatArray, hitPose: Pose?, basePose: Pose?) {
+        fun updateBaselineSnapshot(vpMat: FloatArray, basePose: Pose?) {
             System.arraycopy(vpMat, 0, vpMatrix, 0, 16)
-            snapHitPose = hitPose
+            hasInvVp = Matrix.invertM(invVpMatrix, 0, vpMatrix, 0)
             snapBaselinePose = basePose
             hasSnapshot = true
         }
 
-        fun updateLockedSnapshot(
+        fun updateCaptureSnapshot(
             vpMat: FloatArray,
             anchorPose: Pose,
             camPose: Pose,
@@ -1725,6 +2043,7 @@ class MainActivity : AppCompatActivity() {
             rollLevel: Boolean
         ) {
             System.arraycopy(vpMat, 0, vpMatrix, 0, 16)
+            hasInvVp = Matrix.invertM(invVpMatrix, 0, vpMatrix, 0)
             snapAnchorPose = anchorPose
             snapCamPose = camPose
             snapDwellProgress = dwellProgress
@@ -1733,6 +2052,18 @@ class MainActivity : AppCompatActivity() {
             snapUpDotY = upDotY
             snapRollLevel = rollLevel
             hasSnapshot = true
+        }
+
+        private val matrixGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(72, 88, 166, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f
+        }
+
+        private val matrixCenterAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(135, 88, 166, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 2.8f
         }
 
         private val baselineGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1752,7 +2083,7 @@ class MainActivity : AppCompatActivity() {
         private val baselineTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(200, 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = 2.6f
+            strokeWidth = 2.4f
             strokeCap = Paint.Cap.ROUND
         }
 
@@ -1763,10 +2094,10 @@ class MainActivity : AppCompatActivity() {
             strokeCap = Paint.Cap.ROUND
         }
 
-        private val groundRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(150, 88, 166, 255)
+        private val boxDiagonalPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(110, 63, 185, 80)
             style = Paint.Style.STROKE
-            strokeWidth = 3.5f
+            strokeWidth = 2.2f
         }
 
         private val orbitRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1810,6 +2141,13 @@ class MainActivity : AppCompatActivity() {
         private val nodeLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        private val handleLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0D1117")
+            textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
             textAlign = Paint.Align.CENTER
         }
@@ -1914,75 +2252,175 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
-         * Phase 1 auto-dropped tabletop T-square baseline:
-         * Sits flat on the table perpendicular to the user's facing direction so the physical
-         * asset can be manually squared against it before dropping the orbital pointer.
+         * Draws the world-locked horizontal FRONT LINE plus the 3cm orthogonal adjacent line
+         * matrix extending straight behind it on the table surface.
          */
-        private fun drawPreLockAlignmentBaseline(
+        private fun drawBaselineAndMatrix(
+            canvas: Canvas,
+            basePose: Pose,
+            screenW: Float,
+            screenH: Float,
+            dimmed: Boolean
+        ) {
+            val stepM = 0.03f
+            val halfW = 0.21f   // 42cm wide (14 columns x 3cm)
+            val backZ = frontLineZ - 0.30f // 30cm deep (10 rows x 3cm)
+
+            matrixGridPaint.color = if (dimmed) Color.argb(38, 88, 166, 255) else Color.argb(80, 88, 166, 255)
+            matrixCenterAxisPaint.color = if (dimmed) Color.argb(60, 88, 166, 255) else Color.argb(145, 88, 166, 255)
+
+            // Adjacent vertical (Front-Back) matrix columns
+            var u = -halfW
+            while (u <= halfW + 0.001f) {
+                val p = if (abs(u) < 0.004f) matrixCenterAxisPaint else matrixGridPaint
+                drawTableSegment(canvas, basePose, baselineAzimuth, u, backZ, u, frontLineZ, screenW, screenH, p)
+                u += stepM
+            }
+
+            // Adjacent horizontal (Left-Right) matrix rows parallel to FRONT LINE
+            var v = backZ
+            while (v < frontLineZ - 0.004f) {
+                drawTableSegment(canvas, basePose, baselineAzimuth, -halfW, v, halfW, v, screenW, screenH, matrixGridPaint)
+                v += stepM
+            }
+
+            // Main glowing green FRONT LINE
+            val glowAlpha = if (dimmed) 45 else 95
+            val coreAlpha = if (dimmed) 150 else 255
+            baselineGlowPaint.color = Color.argb(glowAlpha, 63, 185, 80)
+            baselineCorePaint.color = Color.argb(coreAlpha, 63, 185, 80)
+            drawTableSegment(canvas, basePose, baselineAzimuth, -halfW, frontLineZ, halfW, frontLineZ, screenW, screenH, baselineGlowPaint)
+            drawTableSegment(canvas, basePose, baselineAzimuth, -halfW, frontLineZ, halfW, frontLineZ, screenW, screenH, baselineCorePaint)
+
+            if (!dimmed) {
+                // Ruler ticks + outward FRONT arrow
+                var tx = -0.18f
+                while (tx <= 0.181f) {
+                    if (abs(tx) > 0.004f) {
+                        drawTableSegment(canvas, basePose, baselineAzimuth, tx, frontLineZ - 0.009f, tx, frontLineZ + 0.009f, screenW, screenH, baselineTickPaint)
+                    }
+                    tx += stepM
+                }
+
+                val tipZ = frontLineZ + 0.036f
+                drawTableSegment(canvas, basePose, baselineAzimuth, 0f, frontLineZ, 0f, tipZ, screenW, screenH, baselineCorePaint)
+                drawTableSegment(canvas, basePose, baselineAzimuth, 0f, tipZ, -0.015f, tipZ - 0.016f, screenW, screenH, baselineCorePaint)
+                drawTableSegment(canvas, basePose, baselineAzimuth, 0f, tipZ, 0.015f, tipZ - 0.016f, screenW, screenH, baselineCorePaint)
+
+                val labelRot = rotateByAzimuth(0f, 0f, tipZ + 0.022f, baselineAzimuth)
+                val labelPt = projectPoint(
+                    basePose.tx() + labelRot[0],
+                    basePose.ty(),
+                    basePose.tz() + labelRot[2],
+                    screenW, screenH
+                )
+                if (labelPt != null) {
+                    baselineTagPaint.color = Color.parseColor("#3FB950")
+                    canvas.drawText("FRONT LINE", labelPt.x, labelPt.y + 8f, baselineTagPaint)
+                }
+            }
+        }
+
+        private fun drawEdgeHandle(canvas: Canvas, pt: PointF?, label: String, isActive: Boolean) {
+            if (pt == null) return
+            val fillC = if (isActive) Color.parseColor("#F2CC60") else Color.parseColor("#3FB950")
+            val r = if (isActive) 22f else 17f
+            nodeFillPaint.color = fillC
+            nodeStrokePaint.color = Color.WHITE
+            canvas.drawCircle(pt.x, pt.y, r, nodeFillPaint)
+            canvas.drawCircle(pt.x, pt.y, r, nodeStrokePaint)
+            val ty = pt.y - (handleLabelPaint.descent() + handleLabelPaint.ascent()) * 0.5f
+            canvas.drawText(label, pt.x, ty, handleLabelPaint)
+        }
+
+        /**
+         * Stage 2: Draws the 4 detected boundary lines touching the asset's ends on the matrix,
+         * diagonals intersecting at the exact computed center, the automatic Center Pointer,
+         * and draggable L / R / F / B handles for live fine-tuning.
+         */
+        private fun drawDetectedEdgesAndAutoPointer(
             canvas: Canvas,
             basePose: Pose,
             screenW: Float,
             screenH: Float
         ) {
-            val frontZ = 0.065f
-            val halfWidth = 0.17f
-            val tickLen = 0.011f
+            val greenColor = Color.parseColor("#3FB950")
+            val goldColor = Color.parseColor("#E3B341")
 
-            // Main horizontal Front Alignment Baseline (glow + crisp core)
-            baselineGlowPaint.color = Color.argb(95, 63, 185, 80)
-            baselineCorePaint.color = Color.parseColor("#3FB950")
-            drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ, halfWidth, frontZ, screenW, screenH, baselineGlowPaint)
-            drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ, halfWidth, frontZ, screenW, screenH, baselineCorePaint)
-
-            // End caps & 2cm graduation ticks along the baseline for easy visual squaring
-            drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ - 0.018f, -halfWidth, frontZ + 0.018f, screenW, screenH, baselineCorePaint)
-            drawTableSegment(canvas, basePose, baselineAzimuth, halfWidth, frontZ - 0.018f, halfWidth, frontZ + 0.018f, screenW, screenH, baselineCorePaint)
-            var tx = -0.14f
-            while (tx <= 0.141f) {
-                if (abs(tx) > 0.005f) {
-                    drawTableSegment(canvas, basePose, baselineAzimuth, tx, frontZ - tickLen, tx, frontZ + tickLen, screenW, screenH, baselineTickPaint)
-                }
-                tx += 0.02f
+            fun drawEdge(h: EdgeHandle, lx0: Float, lz0: Float, lx1: Float, lz1: Float) {
+                val active = (activeEdgeDrag == h)
+                val c = if (active) goldColor else greenColor
+                baselineGlowPaint.color = Color.argb(if (active) 125 else 85, Color.red(c), Color.green(c), Color.blue(c))
+                baselineCorePaint.color = c
+                drawTableSegment(canvas, basePose, baselineAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineGlowPaint)
+                drawTableSegment(canvas, basePose, baselineAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineCorePaint)
             }
 
-            // Center perpendicular T-square guide running behind the baseline + FRONT chevron
-            drawTableSegment(canvas, basePose, baselineAzimuth, 0f, -0.10f, 0f, frontZ + 0.035f, screenW, screenH, baselineSubGuidePaint)
-            drawTableSegment(canvas, basePose, baselineAzimuth, -0.05f, 0f, 0.05f, 0f, screenW, screenH, baselineSubGuidePaint)
+            // 4 Boundary lines kissing the asset's ends
+            drawEdge(EdgeHandle.LEFT, boxUMin, boxVMin, boxUMin, boxVMax)
+            drawEdge(EdgeHandle.RIGHT, boxUMax, boxVMin, boxUMax, boxVMax)
+            drawEdge(EdgeHandle.FRONT, boxUMin, boxVMax, boxUMax, boxVMax)
+            drawEdge(EdgeHandle.BACK, boxUMin, boxVMin, boxUMax, boxVMin)
 
-            // Outward arrow pointing toward the user's Front side
-            val tipZ = frontZ + 0.038f
-            drawTableSegment(canvas, basePose, baselineAzimuth, 0f, frontZ, 0f, tipZ, screenW, screenH, baselineCorePaint)
-            drawTableSegment(canvas, basePose, baselineAzimuth, 0f, tipZ, -0.016f, tipZ - 0.018f, screenW, screenH, baselineCorePaint)
-            drawTableSegment(canvas, basePose, baselineAzimuth, 0f, tipZ, 0.016f, tipZ - 0.018f, screenW, screenH, baselineCorePaint)
+            // Corner diagonals visually proving the pointer sits at the exact geometric center
+            drawTableSegment(canvas, basePose, baselineAzimuth, boxUMin, boxVMin, boxUMax, boxVMax, screenW, screenH, boxDiagonalPaint)
+            drawTableSegment(canvas, basePose, baselineAzimuth, boxUMin, boxVMax, boxUMax, boxVMin, screenW, screenH, boxDiagonalPaint)
 
-            val labelRot = rotateByAzimuth(0f, 0f, tipZ + 0.022f, baselineAzimuth)
-            val labelPt = projectPoint(
-                basePose.tx() + labelRot[0],
-                basePose.ty(),
-                basePose.tz() + labelRot[2],
-                screenW, screenH
-            )
-            if (labelPt != null) {
-                baselineTagPaint.color = Color.parseColor("#3FB950")
-                canvas.drawText("FRONT LINE", labelPt.x, labelPt.y + 8f, baselineTagPaint)
+            val uMid = (boxUMin + boxUMax) * 0.5f
+            val vMid = (boxVMin + boxVMax) * 0.5f
+
+            fun projUV(u: Float, yOff: Float, v: Float): PointF? {
+                val w = baselineUVToWorld(u, basePose.ty() + yOff, v, basePose, baselineAzimuth)
+                return projectPoint(w[0], w[1], w[2], screenW, screenH)
+            }
+
+            handleLeftPt = projUV(boxUMin, 0f, vMid)
+            handleRightPt = projUV(boxUMax, 0f, vMid)
+            handleFrontPt = projUV(uMid, 0f, boxVMax)
+            handleBackPt = projUV(uMid, 0f, boxVMin)
+
+            drawEdgeHandle(canvas, handleLeftPt, "L", activeEdgeDrag == EdgeHandle.LEFT)
+            drawEdgeHandle(canvas, handleRightPt, "R", activeEdgeDrag == EdgeHandle.RIGHT)
+            drawEdgeHandle(canvas, handleFrontPt, "F", activeEdgeDrag == EdgeHandle.FRONT)
+            drawEdgeHandle(canvas, handleBackPt, "B", activeEdgeDrag == EdgeHandle.BACK)
+
+            // Automatic Center Pointer rising directly from (uMid, vMid)
+            val basePt = projUV(uMid, 0f, vMid)
+            val orbPt = projUV(uMid, targetCenterY, vMid)
+            handleOrbPt = orbPt
+
+            if (basePt != null && orbPt != null) {
+                stemPaint.color = if (isDraggingHeight) goldColor else Color.parseColor("#58A6FF")
+                stemPaint.strokeWidth = if (isDraggingHeight) 5.5f else 4.0f
+                canvas.drawLine(basePt.x, basePt.y, orbPt.x, orbPt.y, stemPaint)
+                canvas.drawCircle(basePt.x, basePt.y, 8f, centerOrbCorePaint)
+
+                centerOrbRingPaint.color = if (isDraggingHeight) goldColor else greenColor
+                canvas.drawCircle(orbPt.x, orbPt.y, 18f, centerOrbRingPaint)
+                canvas.drawCircle(orbPt.x, orbPt.y, 7f, centerOrbCorePaint)
+
+                if (isDraggingHeight) {
+                    val liveMinM = computeCaptureDistanceBoundsM(0)[0]
+                    drawAdjustPill(canvas, orbPt, "↕ H:${formatCm(targetCenterY)} · MIN ${formatCm(liveMinM)}", screenW)
+                } else if (activeEdgeDrag != EdgeHandle.NONE) {
+                    drawAdjustPill(canvas, orbPt, "BOX ${formatCm(assetWidth)} × ${formatCm(assetDepth)}", screenW)
+                }
             }
         }
 
         /**
-         * Phase 2 locked 4-sided cardinal baseline frame on the table:
-         * Draws all 4 orthogonal side baselines (Front/Right/Back/Left) aligned strictly to
-         * initialAzimuth, highlighting the active side's baseline to visually square each capture.
+         * Stage 3: Locked 4-sided rectangular cardinal baselines on the table matching armHalfX / armHalfZ.
          */
         private fun drawLockedCardinalBaselines(
             canvas: Canvas,
             anchorPose: Pose,
-            lineDist: Float,
             screenW: Float,
             screenH: Float,
             activeColor: Int
         ) {
-            val halfSpan = (lineDist * 1.38f).coerceAtLeast(0.085f)
-            val tickOut = (lineDist * 0.36f).coerceIn(0.022f, 0.08f)
+            val halfSpanX = (armHalfX * 1.28f).coerceAtLeast(0.075f)
+            val halfSpanZ = (armHalfZ * 1.28f).coerceAtLeast(0.075f)
+            val tickOut = (min(armHalfX, armHalfZ) * 0.36f).coerceIn(0.022f, 0.08f)
             val activeStepId = if (currentStepIdx < sequence.size) sequence[currentStepIdx].id else ""
 
             fun drawCardinalSide(sideId: String, lx0: Float, lz0: Float, lx1: Float, lz1: Float, nx: Float, nz: Float) {
@@ -1994,14 +2432,12 @@ class MainActivity : AppCompatActivity() {
                     drawTableSegment(canvas, anchorPose, initialAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineGlowPaint)
                     drawTableSegment(canvas, anchorPose, initialAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineCorePaint)
 
-                    // Center outward alignment tick pointing directly toward the active side's camera spot
                     val mx = (lx0 + lx1) * 0.5f
                     val mz = (lz0 + lz1) * 0.5f
                     val tx = mx + nx * tickOut
                     val tz = mz + nz * tickOut
                     drawTableSegment(canvas, anchorPose, initialAzimuth, mx, mz, tx, tz, screenW, screenH, baselineCorePaint)
 
-                    // Small arrowhead at the outward tick tip
                     val px = -nz * (tickOut * 0.42f)
                     val pz = nx * (tickOut * 0.42f)
                     val bx = tx - nx * (tickOut * 0.45f)
@@ -2019,11 +2455,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Front (+Z), Right (+X), Back (-Z), Left (-X)
-            drawCardinalSide("front", -halfSpan, lineDist, halfSpan, lineDist, 0f, 1f)
-            drawCardinalSide("right", lineDist, -halfSpan, lineDist, halfSpan, 1f, 0f)
-            drawCardinalSide("back", -halfSpan, -lineDist, halfSpan, -lineDist, 0f, -1f)
-            drawCardinalSide("left", -lineDist, -halfSpan, -lineDist, halfSpan, -1f, 0f)
+            // Rectangular Front (+armHalfZ), Right (+armHalfX), Back (-armHalfZ), Left (-armHalfX)
+            drawCardinalSide("front", -halfSpanX, armHalfZ, halfSpanX, armHalfZ, 0f, 1f)
+            drawCardinalSide("right", armHalfX, -halfSpanZ, armHalfX, halfSpanZ, 1f, 0f)
+            drawCardinalSide("back", -halfSpanX, -armHalfZ, halfSpanX, -armHalfZ, 0f, -1f)
+            drawCardinalSide("left", -armHalfX, -halfSpanZ, -armHalfX, halfSpanZ, -1f, 0f)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -2037,84 +2473,51 @@ class MainActivity : AppCompatActivity() {
             val goldColor = Color.parseColor("#E3B341")
 
             // =========================================================================
-            // PHASE 1: AUTO-DROPPED HORIZONTAL BASELINE + GLIDING POINTER PREVIEW
+            // STAGE 1: AUTO-DROPPED BASELINE + ADJACENT LINE MATRIX (NO POINTER YET)
             // =========================================================================
-            if (!isPointerPlaced) {
-                canvas.drawCircle(cx, cy, 18f, hudCrosshairPaint)
-                canvas.drawCircle(cx, cy, 4f, centerOrbCorePaint)
+            if (stage == RigStage.ALIGN_MATRIX) {
+                canvas.drawCircle(cx, cy, 16f, hudCrosshairPaint)
+                canvas.drawCircle(cx, cy, 3.5f, centerOrbCorePaint)
 
-                // Draw the world-locked horizontal baseline immediately once table scan locks
                 val bp = snapBaselinePose
                 if (isBaselinePlaced && bp != null) {
-                    drawPreLockAlignmentBaseline(canvas, bp, screenW, screenH)
-                }
-
-                // Draw the gliding blue base pointer where the user will drop the asset anchor
-                val hp = snapHitPose ?: return
-                val outerR = 0.042f
-                val innerR = 0.012f
-                val pinH = targetCenterY
-
-                val outerPts = mutableListOf<PointF?>()
-                val innerPts = mutableListOf<PointF?>()
-                val steps = 32
-                for (i in 0 until steps) {
-                    val ang = (2.0 * Math.PI * i / steps).toFloat()
-                    val c = cos(ang); val s = sin(ang)
-                    outerPts.add(projectPoint(hp.tx() + outerR * c, hp.ty(), hp.tz() + outerR * s, screenW, screenH))
-                    innerPts.add(projectPoint(hp.tx() + innerR * c, hp.ty(), hp.tz() + innerR * s, screenW, screenH))
-                }
-
-                groundRingPaint.color = Color.parseColor("#58A6FF")
-                groundRingPaint.strokeWidth = 4.0f
-                for (i in 0 until steps) {
-                    val next = (i + 1) % steps
-                    val o0 = outerPts[i]; val o1 = outerPts[next]
-                    if (o0 != null && o1 != null) canvas.drawLine(o0.x, o0.y, o1.x, o1.y, groundRingPaint)
-                    val i0 = innerPts[i]; val i1 = innerPts[next]
-                    if (i0 != null && i1 != null) canvas.drawLine(i0.x, i0.y, i1.x, i1.y, orbitRingPaint)
-                }
-
-                val basePt = projectPoint(hp.tx(), hp.ty(), hp.tz(), screenW, screenH)
-                val tipPt = projectPoint(hp.tx(), hp.ty() + pinH, hp.tz(), screenW, screenH)
-                if (basePt != null && tipPt != null) {
-                    stemPaint.color = if (isDraggingHeight) goldColor else Color.argb(170, 88, 166, 255)
-                    stemPaint.strokeWidth = if (isDraggingHeight) 5.0f else 3.0f
-                    centerOrbRingPaint.color = if (isDraggingHeight) goldColor else Color.argb(230, 88, 166, 255)
-                    canvas.drawLine(basePt.x, basePt.y, tipPt.x, tipPt.y, stemPaint)
-                    canvas.drawCircle(basePt.x, basePt.y, 7f, centerOrbCorePaint)
-                    canvas.drawCircle(tipPt.x, tipPt.y, 13f, centerOrbRingPaint)
-                    canvas.drawCircle(tipPt.x, tipPt.y, 5f, centerOrbCorePaint)
-                    if (isDraggingHeight) {
-                        drawAdjustPill(canvas, tipPt, "↕ H: ${formatCm(targetCenterY)}", screenW)
-                    }
+                    drawBaselineAndMatrix(canvas, bp, screenW, screenH, dimmed = false)
                 }
                 return
             }
 
             // =========================================================================
-            // PHASE 2: LOCKED 4-SIDED CARDINAL BASELINES + 5-SHOT POINTER DOME
+            // STAGE 2: AUTO-DETECTED EDGES + COMPUTED CENTER POINTER + LIVE TRIM
+            // =========================================================================
+            if (stage == RigStage.VERIFY_BOUNDS) {
+                val bp = snapBaselinePose ?: return
+                drawBaselineAndMatrix(canvas, bp, screenW, screenH, dimmed = true)
+                drawDetectedEdgesAndAutoPointer(canvas, bp, screenW, screenH)
+                return
+            }
+
+            // =========================================================================
+            // STAGE 3: LOCKED 5-SHOT RECTANGULAR CARDINAL CAPTURE RIG
             // =========================================================================
             val anchorPose = snapAnchorPose ?: return
             val centerOrb = getCenterOrbWorld(anchorPose)
-            val ringR = armRadius
             val greenColor = Color.parseColor("#3FB950")
             val activeRed = Color.parseColor("#F85149")
             val mutedGrey = Color.argb(140, 180, 195, 210)
             val activeColor = if (isAligned) greenColor else activeRed
 
-            // 1. 4-Sided Cardinal Baselines flat on the table + subtle level equator ring
-            drawLockedCardinalBaselines(canvas, anchorPose, ringR, screenW, screenH, activeColor)
+            // 1. 4-Sided Rectangular Cardinal Baselines flat on table + elliptical level ring
+            drawLockedCardinalBaselines(canvas, anchorPose, screenW, screenH, activeColor)
 
             val ringSteps = 40
             val equatorPts = arrayOfNulls<PointF>(ringSteps)
             for (i in 0 until ringSteps) {
                 val ang = (2.0 * Math.PI * i / ringSteps).toFloat()
-                val rot = rotateByAzimuth(cos(ang), 0f, sin(ang), initialAzimuth)
+                val rot = rotateByAzimuth(cos(ang) * armHalfX, 0f, sin(ang) * armHalfZ, initialAzimuth)
                 equatorPts[i] = projectPoint(
-                    centerOrb[0] + rot[0] * ringR,
+                    centerOrb[0] + rot[0],
                     centerOrb[1],
-                    centerOrb[2] + rot[2] * ringR,
+                    centerOrb[2] + rot[2],
                     screenW, screenH
                 )
             }
@@ -2171,7 +2574,7 @@ class MainActivity : AppCompatActivity() {
                     drawAdjustPill(canvas, orbPt, "↕ H:${formatCm(targetCenterY)} · MIN ${formatCm(liveMinM)}", screenW)
                 } else if (isPinchingArms) {
                     val liveMinM = computeCaptureDistanceBoundsM(currentStepIdx)[0]
-                    drawAdjustPill(canvas, orbPt, "↔ ARM:${formatCm(armRadius)} · MIN ${formatCm(liveMinM)}", screenW)
+                    drawAdjustPill(canvas, orbPt, "↔ ${formatCm(armHalfX)}×${formatCm(armHalfZ)} · MIN ${formatCm(liveMinM)}", screenW)
                 }
             }
 
@@ -2215,13 +2618,10 @@ class MainActivity : AppCompatActivity() {
             canvas.drawCircle(cx, cy, reticleR, hudCrosshairPaint)
             canvas.drawCircle(cx, cy, 8f, hudCrosshairPaint)
 
-            // Live horizon leveler on the 4 horizontal cardinal sides (snaps flat & green when level)
             if (currentStepIdx < sequence.size && sequence[currentStepIdx].targetTilt == 0) {
-                // Fixed horizontal reference notches outside the bullseye ring
                 canvas.drawLine(cx - reticleR - 20f, cy, cx - reticleR - 5f, cy, hudCrosshairPaint)
                 canvas.drawLine(cx + reticleR + 5f, cy, cx + reticleR + 20f, cy, hudCrosshairPaint)
 
-                // Rotating true-horizon wings inside the bullseye
                 val hLen = hypot(snapUpDotY, snapUpDotX).coerceAtLeast(1e-4f)
                 val hdx = snapUpDotY / hLen
                 val hdy = snapUpDotX / hLen
