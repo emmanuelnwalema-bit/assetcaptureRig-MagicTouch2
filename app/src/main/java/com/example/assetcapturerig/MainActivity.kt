@@ -3,10 +3,6 @@ package com.example.assetcapturerig
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -68,7 +64,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var valAlign: TextView
     private lateinit var valScale: TextView
     private lateinit var torchToggleBtn: TextView
-    private lateinit var cardinalSnapBtn: TextView
     private lateinit var resetLineBtn: TextView
 
     private lateinit var distIndicator: TextView
@@ -91,58 +86,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullPreviewLabel: TextView
     private lateinit var closePreviewBtn: Button
 
-    private val debugLog = StringBuilder("App Initialized (Auto-Drop Cardinal/Free Baseline + 5-Shot Pointers + Roll Level)\n")
+    private val debugLog = StringBuilder("App Initialized (Auto-Drop Baseline + 5-Shot Cardinal Pointers + Roll Level)\n")
     private var toneGen: ToneGenerator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    // =========================================================
-    // MAGNETIC CARDINAL SNAP SENSOR (TYPE_ROTATION_VECTOR)
-    // =========================================================
-    private lateinit var sensorManager: SensorManager
-    private var rotationVectorSensor: Sensor? = null
-    private val sensorRotMatrix = FloatArray(9)
-    private var hasCompassHeading = false
-    private var smoothCompassSin = 0f
-    private var smoothCompassCos = 1f
-    @Volatile private var currentCompassHeadingRad = 0f
-    @Volatile private var compassAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
-
-    private var isCardinalSnapEnabled = true
-    private var lockedCardinalTag = "FREE"
-    private var lockedBaselineLineLabel = "FRONT LINE"
-
-    private val compassListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-            if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) return
-            SensorManager.getRotationMatrixFromVector(sensorRotMatrix, event.values)
-
-            // Rear camera forward (-Z in device coords) in World ENU = (-R[2], -R[5], -R[8])
-            val fwdEast = -sensorRotMatrix[2]
-            val fwdNorth = -sensorRotMatrix[5]
-            val rawHeading = if (hypot(fwdEast, fwdNorth) >= 0.18f) {
-                atan2(fwdEast, fwdNorth)
-            } else {
-                // Phone nearly flat: fall back to device top edge (+Y) in World ENU = (R[1], R[4])
-                atan2(sensorRotMatrix[1], sensorRotMatrix[4])
-            }
-
-            val s = sin(rawHeading)
-            val c = cos(rawHeading)
-            if (!hasCompassHeading) {
-                smoothCompassSin = s
-                smoothCompassCos = c
-                hasCompassHeading = true
-            } else {
-                smoothCompassSin += 0.25f * (s - smoothCompassSin)
-                smoothCompassCos += 0.25f * (c - smoothCompassCos)
-            }
-            currentCompassHeadingRad = atan2(smoothCompassSin, smoothCompassCos)
-        }
-
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-            compassAccuracy = accuracy
-        }
-    }
 
     private var currentStepIdx = 0
     private var isBaselinePlaced = false
@@ -203,12 +149,6 @@ class MainActivity : AppCompatActivity() {
         val detected: Boolean
     )
 
-    private data class SnappedOrientation(
-        val azimuthRad: Float,
-        val hudTag: String,
-        val lineLabel: String
-    )
-
     // Streamlined 5-shot cardinal capture set aligned to the tabletop baseline
     private val sequence = listOf(
         SequenceStep("front", "1. FRONT (0° LEVEL)", "SQUARE TO FRONT BASELINE", 0, 0),
@@ -221,13 +161,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        rotationVectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if (rotationVectorSensor == null) {
-            isCardinalSnapEnabled = false
-            logDebug("⚠️ TYPE_ROTATION_VECTOR unavailable — defaulting to FREE baseline")
-        }
 
         rootLayout = findViewById(R.id.rootLayout)
         sceneView = findViewById(R.id.arSceneView)
@@ -362,16 +295,8 @@ class MainActivity : AppCompatActivity() {
         updateScaleLabels()
     }
 
-    override fun onResume() {
-        super.onResume()
-        rotationVectorSensor?.let { sensor ->
-            sensorManager.registerListener(compassListener, sensor, SensorManager.SENSOR_DELAY_GAME)
-        }
-    }
-
     override fun onPause() {
         super.onPause()
-        sensorManager.unregisterListener(compassListener)
         if (isTorchEnabled) {
             setTorchEnabled(false, showToast = false)
         }
@@ -380,7 +305,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         try {
-            sensorManager.unregisterListener(compassListener)
             if (isTorchEnabled) {
                 setTorchEnabled(false, showToast = false)
             }
@@ -392,13 +316,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // LIVE ARCORE FLASHLIGHT (TORCH), CARDINAL SNAP TOGGLE & BASELINE RE-SET
+    // LIVE ARCORE FLASHLIGHT (TORCH) & BASELINE RE-SET CONTROLS
     // =========================================================================
     private fun setupTelemetryButtons() {
         val density = resources.displayMetrics.density
-        val padH = (9 * density).roundToInt()
-        val padV = (5 * density).roundToInt()
-        val gapPx = (5 * density).roundToInt()
+        val padH = (10 * density).roundToInt()
+        val padV = (6 * density).roundToInt()
+        val topMarginPx = (8 * density).roundToInt()
 
         torchToggleBtn = TextView(this).apply {
             textSize = 11f
@@ -409,18 +333,6 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 setTorchEnabled(!isTorchEnabled, showToast = true)
-            }
-        }
-
-        cardinalSnapBtn = TextView(this).apply {
-            textSize = 11f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(padH, padV, padH, padV)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                toggleCardinalSnapMode()
             }
         }
 
@@ -446,81 +358,42 @@ class MainActivity : AppCompatActivity() {
 
         val telemetryBox = valScale.parent as? LinearLayout
         if (telemetryBox != null) {
-            fun boxParams(topMarginPx: Int) = LinearLayout.LayoutParams(
+            val lpTorch = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = topMarginPx
             }
-            telemetryBox.addView(torchToggleBtn, boxParams((7 * density).roundToInt()))
-            telemetryBox.addView(cardinalSnapBtn, boxParams(gapPx))
-            telemetryBox.addView(resetLineBtn, boxParams(gapPx))
+            val lpReset = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (6 * density).roundToInt()
+            }
+            telemetryBox.addView(torchToggleBtn, lpTorch)
+            telemetryBox.addView(resetLineBtn, lpReset)
         } else {
-            fun floatParams(topDp: Int) = FrameLayout.LayoutParams(
+            val lpTorch = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
             ).apply {
-                topMargin = (topDp * density).roundToInt()
+                topMargin = (118 * density).roundToInt()
                 rightMargin = (12 * density).roundToInt()
             }
-            rootLayout.addView(torchToggleBtn, floatParams(118))
-            rootLayout.addView(cardinalSnapBtn, floatParams(150))
-            rootLayout.addView(resetLineBtn, floatParams(182))
+            val lpReset = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = (154 * density).roundToInt()
+                rightMargin = (12 * density).roundToInt()
+            }
+            rootLayout.addView(torchToggleBtn, lpTorch)
+            rootLayout.addView(resetLineBtn, lpReset)
         }
 
         updateTorchButtonUI()
-        updateCardinalSnapButtonUI()
-    }
-
-    private fun toggleCardinalSnapMode() {
-        if (isPointerPlaced) return
-        if (!isCardinalSnapEnabled && rotationVectorSensor == null) {
-            Toast.makeText(this, "Compass sensor unavailable on this device", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        isCardinalSnapEnabled = !isCardinalSnapEnabled
-        updateCardinalSnapButtonUI()
-
-        val frame = lastFrame
-        val bAnchor = baselineAnchor
-        if (isBaselinePlaced && frame != null && bAnchor != null) {
-            val snapped = computeBaselineOrientation(frame.camera.pose, bAnchor.pose)
-            baselineAzimuth = snapped.azimuthRad
-            initialAzimuth = snapped.azimuthRad
-            lockedCardinalTag = snapped.hudTag
-            lockedBaselineLineLabel = snapped.lineLabel
-            requestOverlayRedraw()
-            logDebug("✓ Mode Switched -> ${snapped.hudTag} | Azimuth: ${Math.toDegrees(baselineAzimuth.toDouble()).roundToInt()}°")
-            Toast.makeText(
-                this,
-                if (isCardinalSnapEnabled) "Snapped to Cardinal ${snapped.hudTag}" else "Free facing baseline enabled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    private fun updateCardinalSnapButtonUI() {
-        val density = resources.displayMetrics.density
-        val bg = GradientDrawable().apply {
-            cornerRadius = 8f * density
-            if (isCardinalSnapEnabled) {
-                setColor(Color.parseColor("#0F2A1A"))
-                setStroke((1.3f * density).roundToInt(), Color.parseColor("#3FB950"))
-            } else {
-                setColor(Color.parseColor("#161B22"))
-                setStroke((1f * density).roundToInt(), Color.parseColor("#30363D"))
-            }
-        }
-        cardinalSnapBtn.background = bg
-        if (isCardinalSnapEnabled) {
-            cardinalSnapBtn.text = "🧭 SNAP: N/E/S/W"
-            cardinalSnapBtn.setTextColor(Color.parseColor("#3FB950"))
-        } else {
-            cardinalSnapBtn.text = "SNAP: FREE"
-            cardinalSnapBtn.setTextColor(Color.parseColor("#8B949E"))
-        }
     }
 
     private fun isFlashAvailable(session: Session): Boolean {
@@ -589,56 +462,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             torchToggleBtn.text = "FLASH: OFF"
             torchToggleBtn.setTextColor(Color.parseColor("#8B949E"))
-        }
-    }
-
-    private fun normalizeAngleRad(rad: Float): Float {
-        var a = rad
-        val twoPi = (2.0 * Math.PI).toFloat()
-        val pi = Math.PI.toFloat()
-        while (a > pi) a -= twoPi
-        while (a < -pi) a += twoPi
-        return a
-    }
-
-    private fun getCameraArFacingAzimuth(camPose: Pose): Float {
-        val backX = camPose.zAxis[0]
-        val backZ = camPose.zAxis[2]
-        return if (hypot(backX, backZ) >= 0.18f) {
-            atan2(backX, backZ)
-        } else {
-            atan2(-camPose.yAxis[0], -camPose.yAxis[2])
-        }
-    }
-
-    /**
-     * Snaps the baseline azimuth to the nearest 90° magnetic cardinal axis (N/E/S/W)
-     * when Cardinal Snap is enabled, or uses your exact facing angle in FREE mode.
-     */
-    private fun computeBaselineOrientation(camPose: Pose, anchorPose: Pose): SnappedOrientation {
-        if (!isCardinalSnapEnabled || !hasCompassHeading) {
-            val dx = camPose.tx() - anchorPose.tx()
-            val dz = camPose.tz() - anchorPose.tz()
-            return SnappedOrientation(
-                azimuthRad = atan2(dx, dz),
-                hudTag = "FREE",
-                lineLabel = "FRONT LINE"
-            )
-        }
-
-        val camFacingAz = getCameraArFacingAzimuth(camPose)
-        val headingDeg = ((Math.toDegrees(currentCompassHeadingRad.toDouble()) % 360.0) + 360.0) % 360.0
-        val quadrant = ((headingDeg + 45.0) / 90.0).toInt() % 4
-        val snappedRad = Math.toRadians(quadrant * 90.0).toFloat()
-
-        val headingDeltaRad = normalizeAngleRad(snappedRad - currentCompassHeadingRad)
-        val snappedAz = normalizeAngleRad(camFacingAz - headingDeltaRad)
-
-        return when (quadrant) {
-            0 -> SnappedOrientation(snappedAz, "N (E–W)", "FRONT · E–W LINE")
-            1 -> SnappedOrientation(snappedAz, "E (N–S)", "FRONT · N–S LINE")
-            2 -> SnappedOrientation(snappedAz, "S (E–W)", "FRONT · E–W LINE")
-            else -> SnappedOrientation(snappedAz, "W (N–S)", "FRONT · N–S LINE")
         }
     }
 
@@ -1143,7 +966,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // PHASE 1: AUTO-DROP HORIZONTAL BASELINE (CARDINAL N/E/S/W OR FREE)
+    // PHASE 1: AUTO-DROP HORIZONTAL BASELINE RIGHT AFTER TABLE SCAN
     // =========================================================================
     private fun lockInitialBaseline(frame: Frame, tablePlane: Plane, tablePose: Pose) {
         val tableY = tablePlane.centerPose.ty()
@@ -1153,18 +976,18 @@ class MainActivity : AppCompatActivity() {
         baselineAnchor = anchor
         resetAnchorDamper(anchor.pose)
 
-        val snapped = computeBaselineOrientation(frame.camera.pose, anchor.pose)
-        baselineAzimuth = snapped.azimuthRad
-        initialAzimuth = snapped.azimuthRad
-        lockedCardinalTag = snapped.hudTag
-        lockedBaselineLineLabel = snapped.lineLabel
+        val camPose = frame.camera.pose
+        val dx = camPose.tx() - anchor.pose.tx()
+        val dz = camPose.tz() - anchor.pose.tz()
+        baselineAzimuth = atan2(dx, dz)
+        initialAzimuth = baselineAzimuth
         isBaselinePlaced = true
 
         actionButton.text = "DROP ASSET POINTER"
         resetLineBtn.visibility = View.VISIBLE
 
-        val compassDeg = (((Math.toDegrees(currentCompassHeadingRad.toDouble()) % 360.0) + 360.0) % 360.0).roundToInt()
-        logDebug("✓ Baseline Auto-Dropped [${snapped.hudTag}] | Compass: ${compassDeg}° (acc=$compassAccuracy)")
+        val yawDeg = Math.toDegrees(baselineAzimuth.toDouble()).roundToInt()
+        logDebug("✓ Alignment Baseline Auto-Dropped | Facing Yaw: ${yawDeg}°")
         try {
             toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 80)
         } catch (_: Exception) {}
@@ -1182,11 +1005,7 @@ class MainActivity : AppCompatActivity() {
             val (plane, pose) = resolveStrictTableSurface(frame)
             if (plane != null && pose != null) {
                 lockInitialBaseline(frame, plane, pose)
-                Toast.makeText(
-                    this,
-                    if (isCardinalSnapEnabled) "Baseline snapped to $lockedCardinalTag" else "Baseline re-aligned to facing direction",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(this, "Baseline re-aligned to your current facing direction", Toast.LENGTH_SHORT).show()
                 requestOverlayRedraw()
                 return
             }
@@ -1219,7 +1038,8 @@ class MainActivity : AppCompatActivity() {
         val lockedAzimuth = if (isBaselinePlaced) {
             baselineAzimuth
         } else {
-            computeBaselineOrientation(frame.camera.pose, anchor.pose).azimuthRad
+            val cp = frame.camera.pose
+            atan2(cp.tx() - anchor.pose.tx(), cp.tz() - anchor.pose.tz())
         }
         initialAzimuth = lockedAzimuth
 
@@ -1281,7 +1101,6 @@ class MainActivity : AppCompatActivity() {
         )
 
         actionButton.visibility = View.GONE
-        cardinalSnapBtn.visibility = View.GONE
         resetLineBtn.visibility = View.GONE
         scaleBar.visibility = View.VISIBLE
         previewScrollView.visibility = View.VISIBLE
@@ -1295,13 +1114,13 @@ class MainActivity : AppCompatActivity() {
         val distBounds = computeCaptureDistanceBoundsM(currentStepIdx)
         val modeTag = if (probe.detected) "Auto-Depth" else "Compact-Fallback"
         logDebug(
-            "✓ Pointer Dropped [$modeTag · $lockedCardinalTag] | Asset ~${formatCm(assetRadius * 2f)}×${formatCm(measuredAssetFullHeight)} " +
+            "✓ Pointer Dropped [$modeTag] | Asset ~${formatCm(assetRadius * 2f)}×${formatCm(measuredAssetFullHeight)} " +
                 "| Arm:${formatCm(armRadius)} | Orb H:${formatCm(targetCenterY)} | MinDist:${formatCm(distBounds[0])} " +
                 "| Locked Baseline Yaw:${Math.toDegrees(initialAzimuth.toDouble()).roundToInt()}°"
         )
         Toast.makeText(
             this,
-            "Locked [$lockedCardinalTag] · H: ${formatCm(targetCenterY)} · Min: ${formatCm(distBounds[0])}",
+            "Locked to baseline · H: ${formatCm(targetCenterY)} · Min: ${formatCm(distBounds[0])}",
             Toast.LENGTH_SHORT
         ).show()
 
@@ -1326,7 +1145,6 @@ class MainActivity : AppCompatActivity() {
 
         actionButton.text = "SCANNING TABLE..."
         actionButton.visibility = View.VISIBLE
-        cardinalSnapBtn.visibility = View.VISIBLE
         resetLineBtn.visibility = View.GONE
         scaleBar.visibility = View.GONE
         forceSnapBtn.visibility = View.GONE
@@ -1472,14 +1290,10 @@ class MainActivity : AppCompatActivity() {
                             (cp.tz() - tablePose.tz()).pow(2)
                     ) * 100f).roundToInt()
                     setTextIfChanged(valDist, "DIST: ${dCm}cm")
-                    setTextIfChanged(valAlign, if (isCardinalSnapEnabled) "SNAP: $lockedCardinalTag" else "LINE: FREE")
+                    setTextIfChanged(valAlign, "LINE LOCKED")
                     setTextIfChanged(distIndicator, "═ SQUARE ASSET FRONT TO GREEN LINE", Color.parseColor("#3FB950"))
                     setTextIfChanged(normalIndicator, "THEN AIM DOT AT ASSET BASE & TAP DROP", Color.parseColor("#58A6FF"))
-                    setTextIfChanged(
-                        centerIndicator,
-                        if (isCardinalSnapEnabled) "LOCKED TO CARDINAL $lockedCardinalTag · ↺ TO MOVE" else "FREE ANGLE MODE · ↺ TO RE-SET LINE",
-                        Color.parseColor("#8B949E")
-                    )
+                    setTextIfChanged(centerIndicator, "TAP ↺ RE-SET LINE TO CHANGE FACING ANGLE", Color.parseColor("#8B949E"))
                 } else {
                     setTextIfChanged(distIndicator, "SCANNING FOR TABLE SURFACE...", Color.parseColor("#E3B341"))
                     setTextIfChanged(normalIndicator, "FACE ASSET FRONT WHILE TABLE LOCKS", Color.parseColor("#8B949E"))
@@ -2099,6 +1913,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        /**
+         * Phase 1 auto-dropped tabletop T-square baseline:
+         * Sits flat on the table perpendicular to the user's facing direction so the physical
+         * asset can be manually squared against it before dropping the orbital pointer.
+         */
         private fun drawPreLockAlignmentBaseline(
             canvas: Canvas,
             basePose: Pose,
@@ -2109,11 +1928,13 @@ class MainActivity : AppCompatActivity() {
             val halfWidth = 0.17f
             val tickLen = 0.011f
 
+            // Main horizontal Front Alignment Baseline (glow + crisp core)
             baselineGlowPaint.color = Color.argb(95, 63, 185, 80)
             baselineCorePaint.color = Color.parseColor("#3FB950")
             drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ, halfWidth, frontZ, screenW, screenH, baselineGlowPaint)
             drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ, halfWidth, frontZ, screenW, screenH, baselineCorePaint)
 
+            // End caps & 2cm graduation ticks along the baseline for easy visual squaring
             drawTableSegment(canvas, basePose, baselineAzimuth, -halfWidth, frontZ - 0.018f, -halfWidth, frontZ + 0.018f, screenW, screenH, baselineCorePaint)
             drawTableSegment(canvas, basePose, baselineAzimuth, halfWidth, frontZ - 0.018f, halfWidth, frontZ + 0.018f, screenW, screenH, baselineCorePaint)
             var tx = -0.14f
@@ -2124,9 +1945,11 @@ class MainActivity : AppCompatActivity() {
                 tx += 0.02f
             }
 
+            // Center perpendicular T-square guide running behind the baseline + FRONT chevron
             drawTableSegment(canvas, basePose, baselineAzimuth, 0f, -0.10f, 0f, frontZ + 0.035f, screenW, screenH, baselineSubGuidePaint)
             drawTableSegment(canvas, basePose, baselineAzimuth, -0.05f, 0f, 0.05f, 0f, screenW, screenH, baselineSubGuidePaint)
 
+            // Outward arrow pointing toward the user's Front side
             val tipZ = frontZ + 0.038f
             drawTableSegment(canvas, basePose, baselineAzimuth, 0f, frontZ, 0f, tipZ, screenW, screenH, baselineCorePaint)
             drawTableSegment(canvas, basePose, baselineAzimuth, 0f, tipZ, -0.016f, tipZ - 0.018f, screenW, screenH, baselineCorePaint)
@@ -2141,10 +1964,15 @@ class MainActivity : AppCompatActivity() {
             )
             if (labelPt != null) {
                 baselineTagPaint.color = Color.parseColor("#3FB950")
-                canvas.drawText(lockedBaselineLineLabel, labelPt.x, labelPt.y + 8f, baselineTagPaint)
+                canvas.drawText("FRONT LINE", labelPt.x, labelPt.y + 8f, baselineTagPaint)
             }
         }
 
+        /**
+         * Phase 2 locked 4-sided cardinal baseline frame on the table:
+         * Draws all 4 orthogonal side baselines (Front/Right/Back/Left) aligned strictly to
+         * initialAzimuth, highlighting the active side's baseline to visually square each capture.
+         */
         private fun drawLockedCardinalBaselines(
             canvas: Canvas,
             anchorPose: Pose,
@@ -2166,12 +1994,14 @@ class MainActivity : AppCompatActivity() {
                     drawTableSegment(canvas, anchorPose, initialAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineGlowPaint)
                     drawTableSegment(canvas, anchorPose, initialAzimuth, lx0, lz0, lx1, lz1, screenW, screenH, baselineCorePaint)
 
+                    // Center outward alignment tick pointing directly toward the active side's camera spot
                     val mx = (lx0 + lx1) * 0.5f
                     val mz = (lz0 + lz1) * 0.5f
                     val tx = mx + nx * tickOut
                     val tz = mz + nz * tickOut
                     drawTableSegment(canvas, anchorPose, initialAzimuth, mx, mz, tx, tz, screenW, screenH, baselineCorePaint)
 
+                    // Small arrowhead at the outward tick tip
                     val px = -nz * (tickOut * 0.42f)
                     val pz = nx * (tickOut * 0.42f)
                     val bx = tx - nx * (tickOut * 0.45f)
@@ -2189,6 +2019,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // Front (+Z), Right (+X), Back (-Z), Left (-X)
             drawCardinalSide("front", -halfSpan, lineDist, halfSpan, lineDist, 0f, 1f)
             drawCardinalSide("right", lineDist, -halfSpan, lineDist, halfSpan, 1f, 0f)
             drawCardinalSide("back", -halfSpan, -lineDist, halfSpan, -lineDist, 0f, -1f)
@@ -2212,11 +2043,13 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(cx, cy, 18f, hudCrosshairPaint)
                 canvas.drawCircle(cx, cy, 4f, centerOrbCorePaint)
 
+                // Draw the world-locked horizontal baseline immediately once table scan locks
                 val bp = snapBaselinePose
                 if (isBaselinePlaced && bp != null) {
                     drawPreLockAlignmentBaseline(canvas, bp, screenW, screenH)
                 }
 
+                // Draw the gliding blue base pointer where the user will drop the asset anchor
                 val hp = snapHitPose ?: return
                 val outerR = 0.042f
                 val innerR = 0.012f
@@ -2270,6 +2103,7 @@ class MainActivity : AppCompatActivity() {
             val mutedGrey = Color.argb(140, 180, 195, 210)
             val activeColor = if (isAligned) greenColor else activeRed
 
+            // 1. 4-Sided Cardinal Baselines flat on the table + subtle level equator ring
             drawLockedCardinalBaselines(canvas, anchorPose, ringR, screenW, screenH, activeColor)
 
             val ringSteps = 40
@@ -2299,6 +2133,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(baseCenterPt.x, baseCenterPt.y, 6f, pointerDiskPaint)
             }
 
+            // 2. Non-active waypoint nodes (captured = green, pending = muted grey)
             for (i in sequence.indices) {
                 if (i == currentStepIdx) continue
                 val dir = getWaypointWorldDirection(i)
@@ -2322,6 +2157,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // 3. Center Target Orb
             if (orbPt != null) {
                 centerOrbRingPaint.color = when {
                     isDraggingHeight || isPinchingArms -> goldColor
@@ -2339,6 +2175,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // 4. Active Floating Waypoint Pointer + 3D Iron-Sight Line (or off-screen chevron)
             if (currentStepIdx < sequence.size) {
                 val activeDir = getWaypointWorldDirection(currentStepIdx)
                 val activeArmR = getWaypointArmRadius(currentStepIdx)
@@ -2371,16 +2208,20 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // 5. Center Bullseye Reticle + Live Horizon Roll-Level Bar + 3-Second Countdown HUD
             val reticleR = 64f
             hudCrosshairPaint.color = if (isAligned) greenColor else Color.argb(145, 255, 255, 255)
             hudCrosshairPaint.strokeWidth = if (isAligned) 4.5f else 3.0f
             canvas.drawCircle(cx, cy, reticleR, hudCrosshairPaint)
             canvas.drawCircle(cx, cy, 8f, hudCrosshairPaint)
 
+            // Live horizon leveler on the 4 horizontal cardinal sides (snaps flat & green when level)
             if (currentStepIdx < sequence.size && sequence[currentStepIdx].targetTilt == 0) {
+                // Fixed horizontal reference notches outside the bullseye ring
                 canvas.drawLine(cx - reticleR - 20f, cy, cx - reticleR - 5f, cy, hudCrosshairPaint)
                 canvas.drawLine(cx + reticleR + 5f, cy, cx + reticleR + 20f, cy, hudCrosshairPaint)
 
+                // Rotating true-horizon wings inside the bullseye
                 val hLen = hypot(snapUpDotY, snapUpDotX).coerceAtLeast(1e-4f)
                 val hdx = snapUpDotY / hLen
                 val hdy = snapUpDotX / hLen
